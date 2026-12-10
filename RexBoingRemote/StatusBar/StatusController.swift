@@ -121,6 +121,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
 
         // The fleet rex: the busiest live server sets the pace. With nothing
         // live — no servers yet, or all of them down — it rests.
+        fleetItem.recheckVisibility()
         fleetItem.character = settings.fleetCharacter
         fleetItem.animate = settings.animate
         fleetItem.color = settings.rexColor
@@ -152,6 +153,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
             let connection = fleet.connection(server.id)
             let snapshot = connection?.snapshot
             let isLive = connection?.state == .live
+            item.recheckVisibility()
             item.character = server.character
             item.animate = settings.animate
             item.color = settings.rexColor

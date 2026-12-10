@@ -45,9 +45,11 @@ final class RexItem: NSObject {
     var onClick: ((RexItem, NSEvent?) -> Void)?
 
     var character: Visualizer = .rex { didSet { if oldValue != character { present() } } }
-    var load: Double = 0
+    /// Eased towards frame by frame while the rex moves; a still one is
+    /// redrawn for it at once, its colour being all that shows the load.
+    var load: Double = 0 { didSet { if oldValue != load, !shouldAnimate { retune() } } }
     var isAsleep = false { didSet { if oldValue != isAsleep { refreshReadout(); retune() } } }
-    var animate = true { didSet { retune() } }
+    var animate = true { didSet { if oldValue != animate { retune() } } }
     /// Where a live rex's colour starts: green, or the menu bar's own colour
     /// as it was before the rex turned green.
     var color: RexColor = .green { didSet { if oldValue != color { refreshReadout() } } }
@@ -56,6 +58,9 @@ final class RexItem: NSObject {
     /// own: the server's name and how it is.
     var toolTip: String? {
         didSet {
+            // Set on every sample; giving the button the same text again
+            // would only rebuild its tooltip area.
+            guard oldValue != toolTip else { return }
             statusItem.button?.toolTip = toolTip
             statusItem.button?.setAccessibilityLabel(toolTip)
         }
@@ -74,7 +79,29 @@ final class RexItem: NSObject {
     private var neutralInk = NSColor.labelColor
     /// Where the live rex's colour starts: `RestInk`, or the label colour for
     /// White → Red, resolved opaque under the button's appearance.
-    private var restInk = NSColor.labelColor
+    private var restInk = NSColor.labelColor { didSet { if oldValue != restInk { rampedInk = nil } } }
+    /// The last colour taken from `LoadInk` and the load it was for: past
+    /// 70% every frame would otherwise build a new one, for a colour already
+    /// on screen.
+    private var rampedInk: NSColor?
+    private var rampedInkLoad: Double = -1
+
+    // Whether anyone can see the item. While nobody can — the displays
+    // asleep, another user's session on screen, or the item itself out of
+    // sight (a full-screen app's hidden menu bar, a menu bar manager's
+    // overflow) — the rex stands still and the readout is drawn on return,
+    // as Rex Boing's own item does.
+    private var displaysAwake = true { didSet { if oldValue != displaysAwake { visibilityChanged() } } }
+    private var sessionActive = true { didSet { if oldValue != sessionActive { visibilityChanged() } } }
+    private var windowVisible = true { didSet { if oldValue != windowVisible { visibilityChanged() } } }
+    private var isSeen: Bool { displaysAwake && sessionActive && windowVisible }
+    /// A readout that changed while the item was out of sight.
+    private var readoutPending = false
+    /// Read once and then on change, not three times a frame.
+    private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        didSet { if oldValue != reduceMotion { retune() } }
+    }
+    private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
     // The Smooth setting of Rex Boing: up to 30 fps, 18 frames a cycle.
     private let maximumFrameRate: Double = 30
@@ -93,6 +120,7 @@ final class RexItem: NSObject {
         }
         refreshReadout()
         startAnimation()
+        observe()
     }
 
     /// Whether the item is somewhere it can be clicked. On a notched Mac a
@@ -113,6 +141,8 @@ final class RexItem: NSObject {
     func remove() {
         displayLink?.invalidate()
         displayLink = nil
+        for observer in observers { observer.center.removeObserver(observer.token) }
+        observers = []
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 
@@ -126,6 +156,12 @@ final class RexItem: NSObject {
         guard let button = statusItem.button else { return }
         let cells = readout.map { [$0] } ?? []
         layout = SignalBadge.layout(cells: cells)
+        if statusItem.length != layout.size.width { statusItem.length = layout.size.width }
+        guard isSeen else {
+            readoutPending = true
+            return
+        }
+        readoutPending = false
         let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
 
         var image: CGImage?
@@ -141,7 +177,6 @@ final class RexItem: NSObject {
                     cells: cells, layout: layout, monochrome: isAsleep, scale: scale),
                 layout: layout, ink: label.withAlphaComponent(CGFloat(inkAlpha)), live: !isAsleep, scale: scale)
         }
-        if statusItem.length != layout.size.width { statusItem.length = layout.size.width }
 
         button.wantsLayer = true
         let root = rootLayer ?? {
@@ -169,7 +204,8 @@ final class RexItem: NSObject {
         visual.contentsScale = scale
         visual.opacity = inkAlpha
         CATransaction.commit()
-        present()
+        // A moving rex is redrawn by its next frame anyway.
+        if !shouldAnimate { present() }
     }
 
     /// Re-resolves colours after the menu bar switched appearance.
@@ -182,15 +218,26 @@ final class RexItem: NSObject {
         canvas.visual = character
         canvas.time = shouldAnimate ? clock : Visualizer.restingTime
         canvas.load = smoothedLoad
-        canvas.color = isAsleep ? neutralInk : LoadInk.color(
-            forLoad: (smoothedLoad * 200).rounded() / 200, neutral: restInk)
+        canvas.color = isAsleep ? neutralInk : rampedColor
         visualLayer.setNeedsDisplay()
+    }
+
+    /// `LoadInk`'s colour for the load on screen, in two hundred steps: finer
+    /// than the eye tells apart in a field this size, coarse enough that a
+    /// steady load builds nothing.
+    private var rampedColor: NSColor {
+        let quantised = (smoothedLoad * 200).rounded() / 200
+        if let rampedInk, quantised == rampedInkLoad { return rampedInk }
+        let color = LoadInk.color(forLoad: quantised, neutral: restInk)
+        rampedInk = color
+        rampedInkLoad = quantised
+        return color
     }
 
     // MARK: - Animation
 
     private var shouldAnimate: Bool {
-        animate && !isAsleep && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        animate && !isAsleep && !reduceMotion && isSeen
     }
 
     private func startAnimation() {
@@ -216,7 +263,8 @@ final class RexItem: NSObject {
             link.isPaused = true
             scheduledRate = 0
             smoothedLoad = load
-            present()
+            // Nobody would see the frame; coming back into view draws one.
+            if isSeen { present() }
             return
         }
         if link.isPaused {
@@ -249,4 +297,65 @@ final class RexItem: NSObject {
         present()
         retune()
     }
+
+    // MARK: - Visibility
+
+    private func observe() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.displaysAwake = false }
+        }))
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.displaysAwake = true }
+        }))
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sessionActive = false }
+        }))
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sessionActive = true
+                self?.recheckVisibility()
+            }
+        }))
+        // Reduce Motion can be switched while the app runs.
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            }
+        }))
+        // Any window's, not only the one the item has now: a menu bar
+        // manager can move the item into a new window. Reading one flag
+        // for a notification that comes when windows move is no cost.
+        let local = NotificationCenter.default
+        observers.append((local, local.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recheckVisibility() }
+        }))
+        recheckVisibility()
+    }
+
+    /// Reads whether the item's window is on screen. Called on each update
+    /// too, which costs one flag, so an item whose window changed without a
+    /// word never stays paused.
+    func recheckVisibility() {
+        guard let window = statusItem.button?.window else { return }
+        windowVisible = window.occlusionState.contains(.visible)
+    }
+
+    private func visibilityChanged() {
+        if isSeen && readoutPending { refreshReadout() }
+        retune()
+    }
 }
+
