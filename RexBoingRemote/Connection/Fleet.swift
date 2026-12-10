@@ -16,6 +16,7 @@ final class Fleet: ObservableObject {
     private let settings: AppSettings
     private var cancellables = Set<AnyCancellable>()
     private var connectionObservers: [Server.ID: AnyCancellable] = [:]
+    private var agentObservers: [Server.ID: AnyCancellable] = [:]
     private var watchdog: Timer?
     private let pathMonitor = NWPathMonitor()
     private var lastPath: (status: NWPath.Status, interfaces: [String])?
@@ -104,6 +105,7 @@ final class Fleet: ObservableObject {
             connection.stop()
             connections[id] = nil
             connectionObservers[id] = nil
+            agentObservers[id] = nil
         }
         for server in servers {
             if let existing = connections[server.id] {
@@ -118,10 +120,27 @@ final class Fleet: ObservableObject {
                             MainActor.assumeIsolated { self?.revision &+= 1 }
                         }
                     }
+                agentObservers[server.id] = connection.$hello
+                    .compactMap { $0?.agent }
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self, id = server.id] agent in
+                        MainActor.assumeIsolated { self?.learn(agent, for: id) }
+                    }
                 if !asleep { connection.start() }
             }
         }
         revision &+= 1
+    }
+
+    /// Fills in the architecture of a server saved without one (added by
+    /// pairing code before the app kept it) from what its agent says about
+    /// itself, so Settings shows it and Update Agent can pick the build.
+    private func learn(_ agent: WireAgent, for id: Server.ID) {
+        guard let saved = store.server(id), saved.arch == nil, let arch = agent.arch else { return }
+        store.update(id) { server in
+            server.arch = arch
+            if server.os == nil { server.os = agent.os }
+        }
     }
 
     // MARK: - Sleep, wake and the network

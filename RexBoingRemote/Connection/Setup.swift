@@ -100,7 +100,12 @@ final class Setup: ObservableObject {
         let control = Paths.controlDirectory
             .appendingPathComponent(String(UUID().uuidString.prefix(8))).path
         let target = SSH.Target(destination: destination, port: port, hostKeyAlias: nil)
-        defer { SSH.closeMaster(target, controlPath: control) }
+        defer {
+            // ssh -O exit waits for the master's answer, up to 5 seconds when
+            // it is wedged: not on the main thread. Nothing after setup uses
+            // this socket, and the master goes by itself after ControlPersist.
+            DispatchQueue.global(qos: .utility).async { SSH.closeMaster(target, controlPath: control) }
+        }
 
         // Which system, and which agent build it needs.
         var os = "linux"
@@ -189,23 +194,34 @@ final class Setup: ObservableObject {
         server.port = port
         server.os = os
         server.arch = arch
-        server.agentVersion = BundledAgent.version
         if let name, !name.isEmpty { server.name = name }
 
         step = .verifying
-        if result?.ok == true, await verify(target, auth: .appKey) {
+        let installed = result?.ok == true
+        let reason = result?.message ?? install.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let answered: AgentInfo
+        if installed, let info = await verify(target, auth: .appKey) {
             server.auth = .appKey
-        } else if await verify(target, auth: .userSSH, agentPath: server.remoteAgentPath) {
+            answered = info
+        } else if let info = await verify(target, auth: .userSSH, agentPath: server.remoteAgentPath) {
+            // An install that failed before it copied the agent (a full
+            // disk) leaves the one that was there, which answers just the
+            // same: on Repair, the old one. Only this app's agent answering
+            // says the copy took.
+            guard installed || info.version == BundledAgent.version else {
+                throw Failure(message: "Couldn't replace the agent on the server.", detail: reason.isEmpty ? nil : reason)
+            }
             // The restricted key could not be used (an administrator's key
             // file on Windows, a centrally managed authorized_keys), but the
             // user's own SSH setup reaches the server without prompts.
             server.auth = .userSSH
+            answered = info
         } else {
-            let reason = result?.message ?? install.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw Failure(
                 message: "The agent is installed, but the server didn't accept Rex Boing Remote's key.",
                 detail: reason.isEmpty ? nil : reason)
         }
+        server.agentVersion = answered.version ?? BundledAgent.version
         step = .done
         return server
     }
@@ -228,9 +244,10 @@ final class Setup: ObservableObject {
             let target = SSH.Target(destination: "\(code.user)@\(address)", port: code.port, hostKeyAlias: alias)
             step = .verifying
             let check = await Run.async(
-                SSH.ssh, SSH.background(target, auth: .appKey, avoidAgent: true) + ["version"],
+                SSH.ssh, await Self.background(target, auth: .appKey) + ["version"],
                 environment: SSH.backgroundEnvironment(), timeout: 20)
             if check.status == 0, check.stdout.contains("\"protocol\"") {
+                let info = Self.agentInfo(check.stdout)
                 var server = existing ?? Server(name: code.name, host: address)
                 server.name = existing?.name ?? code.name
                 server.host = address
@@ -240,8 +257,12 @@ final class Setup: ObservableObject {
                 server.addresses = [address] + code.addresses.filter { $0 != address }
                 server.hostKeyAlias = alias
                 server.auth = .appKey
-                server.os = code.os
-                server.agentVersion = Self.versionField(check.stdout)
+                // What the agent says it is, over what the code says: the
+                // architecture is only in the agent's answer, and Update
+                // Agent needs it to pick the build.
+                server.os = info?.os ?? code.os
+                server.arch = info?.arch
+                server.agentVersion = info?.version
                 step = .done
                 return server
             }
@@ -265,17 +286,37 @@ final class Setup: ObservableObject {
     /// through the restricted key's own upgrade command.
     func upgrade(_ server: Server) async throws {
         if Demo.isActive { throw Failure(message: Demo.setupRefusal) }
-        guard server.auth == .appKey, let os = server.os, let arch = server.arch ?? (os == "darwin" ? "arm64" : nil),
+        // A server added by pairing code has no Repair: the fix there is the
+        // install command, run on the server.
+        let otherWay = server.hostKeyAlias != nil
+            ? "Run the install command on the server again to update its agent."
+            : "Use Repair to update this server's agent."
+        guard server.auth == .appKey else { throw Failure(message: otherWay) }
+        let target = SSH.Target.forServer(server)
+        let options = await Self.background(target, auth: .appKey)
+        var os = server.os
+        var arch = server.arch
+        if arch == nil, os != "darwin" {
+            // Servers paired before the app kept the architecture: their
+            // agent says which build it is.
+            let check = await Run.async(
+                SSH.ssh, options + ["version"], environment: SSH.backgroundEnvironment(), timeout: 20)
+            guard let info = Self.agentInfo(check.stdout) else {
+                throw Failure(message: "The server didn't answer.", detail: ServerConnection.explain(stderr: check.stderr, status: check.status))
+            }
+            os = info.os ?? os
+            arch = info.arch
+        }
+        // macOS has one build for both architectures.
+        guard let os, let arch = arch ?? (os == "darwin" ? "arm64" : nil),
               let agent = BundledAgent.file(os: os, arch: arch),
               let data = try? Data(contentsOf: agent.url) else {
-            throw Failure(message: "Use Repair to update this server's agent.")
+            throw Failure(message: otherWay)
         }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let target = SSH.Target.forServer(server)
         let result = await Run.async(
             SSH.ssh,
-            SSH.background(target, auth: .appKey, avoidAgent: true)
-                + ["upgrade", "--sha256", digest, "--size", String(data.count)],
+            options + ["upgrade", "--sha256", digest, "--size", String(data.count)],
             environment: SSH.backgroundEnvironment(), input: data, timeout: 300)
         guard Self.result(result.stdout)?.ok == true else {
             throw Failure(message: "The update didn't finish.", detail: Self.result(result.stdout)?.message ?? result.stderr)
@@ -290,7 +331,7 @@ final class Setup: ObservableObject {
         let target = SSH.Target.forServer(server)
         let command = server.auth == .appKey ? ["uninstall"] : [server.remoteAgentPath + " uninstall"]
         let result = await Run.async(
-            SSH.ssh, SSH.background(target, auth: server.auth, avoidAgent: server.auth == .appKey) + command,
+            SSH.ssh, await Self.background(target, auth: server.auth) + command,
             environment: SSH.backgroundEnvironment(), timeout: 30)
         if let alias = server.hostKeyAlias { KnownHosts.forget(alias: alias) }
         return Self.result(result.stdout)?.ok == true
@@ -307,12 +348,11 @@ final class Setup: ObservableObject {
         isRunning = true
         defer { isRunning = false }
         let command = enabled ? "install-service" : "uninstall-service"
-        let target = SSH.Target.forServer(server)
+        let options = await Self.background(SSH.Target.forServer(server), auth: server.auth)
         func run() async -> Run.Result {
             await Run.async(
                 SSH.ssh,
-                SSH.background(target, auth: server.auth, avoidAgent: server.auth == .appKey)
-                    + (server.auth == .appKey ? [command] : [server.remoteAgentPath + " " + command]),
+                options + (server.auth == .appKey ? [command] : [server.remoteAgentPath + " " + command]),
                 environment: SSH.backgroundEnvironment(), timeout: 90)
         }
         var result = await run()
@@ -346,12 +386,11 @@ final class Setup: ObservableObject {
         isRunning = true
         defer { isRunning = false }
         let command = "retention --days \(days)"
-        let target = SSH.Target.forServer(server)
+        let options = await Self.background(SSH.Target.forServer(server), auth: server.auth)
         func run() async -> Run.Result {
             await Run.async(
                 SSH.ssh,
-                SSH.background(target, auth: server.auth, avoidAgent: server.auth == .appKey)
-                    + (server.auth == .appKey ? [command] : [server.remoteAgentPath + " " + command]),
+                options + (server.auth == .appKey ? [command] : [server.remoteAgentPath + " " + command]),
                 environment: SSH.backgroundEnvironment(), timeout: 60)
         }
         var result = await run()
@@ -392,16 +431,30 @@ final class Setup: ObservableObject {
             environment: SSH.setupEnvironment(), input: input, timeout: timeout)
     }
 
-    private func verify(_ target: SSH.Target, auth: Server.Auth, agentPath: String? = nil) async -> Bool {
+    /// The agent's own account of itself, if it answers `version`.
+    private func verify(_ target: SSH.Target, auth: Server.Auth, agentPath: String? = nil) async -> AgentInfo? {
         let command = auth == .appKey ? ["version"] : [(agentPath ?? "") + " version"]
+        let options = await Self.background(target, auth: auth)
         for attempt in 0..<2 {
             let result = await Run.async(
-                SSH.ssh, SSH.background(target, auth: auth, avoidAgent: auth == .appKey) + command,
+                SSH.ssh, options + command,
                 environment: SSH.backgroundEnvironment(), timeout: 25)
-            if result.status == 0, result.stdout.contains("\"protocol\"") { return true }
+            if result.status == 0, result.stdout.contains("\"protocol\"") {
+                return Self.agentInfo(result.stdout) ?? AgentInfo()
+            }
             if attempt == 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
         }
-        return false
+        return nil
+    }
+
+    /// The options the stream uses for this server, for the commands sent
+    /// the same way. The app's key needs no SSH agent, so one is kept out of
+    /// it, except where the user's config routes through a jump host, whose
+    /// login may need it: as `ServerConnection` decides.
+    private static func background(_ target: SSH.Target, auth: Server.Auth) async -> [String] {
+        guard auth == .appKey else { return SSH.background(target, auth: auth, avoidAgent: false) }
+        let config = await SSH.resolve(target.destination)
+        return SSH.background(target, auth: auth, avoidAgent: !SSH.usesJumpHost(config))
     }
 
     /// What to try in Terminal for a destination.
@@ -460,10 +513,17 @@ final class Setup: ObservableObject {
         return nil
     }
 
-    private static func versionField(_ output: String) -> String? {
-        struct Version: Decodable { var version: String? }
+    /// What `version` prints: the agent's version, and the system and
+    /// architecture of its build (Go's names: linux, amd64).
+    private struct AgentInfo: Decodable {
+        var version: String?
+        var os: String?
+        var arch: String?
+    }
+
+    private static func agentInfo(_ output: String) -> AgentInfo? {
         for line in output.split(separator: "\n") {
-            if let parsed = try? JSONDecoder().decode(Version.self, from: Data(line.utf8)) { return parsed.version }
+            if let parsed = try? JSONDecoder().decode(AgentInfo.self, from: Data(line.utf8)) { return parsed }
         }
         return nil
     }
