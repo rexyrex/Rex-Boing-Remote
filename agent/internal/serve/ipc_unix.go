@@ -146,12 +146,32 @@ func (u *unixListener) Accept() (conn, error) {
 		}
 		// The directory already keeps other users out; checking the peer
 		// as well costs one system call.
-		if uid, ok := peerUID(c); ok && uid != os.Getuid() {
+		if !peerAllowed(c) {
 			c.Close()
 			continue
 		}
 		return c, nil
 	}
+}
+
+// errNoPeerCred is peerUID's answer on a system that has no way to tell
+// who is at the other end of a socket.
+var errNoPeerCred = errors.New("this system cannot tell a socket's peer")
+
+// peerCred is peerUID; tests replace it.
+var peerCred = peerUID
+
+// peerAllowed reports whether the process at the other end of c runs as
+// this user. A peer that cannot be identified is refused (the check fails
+// closed), except on a system with no way to identify one at all, where
+// the private directory alone keeps other users out. The socket and its
+// directory belong to the effective user, so that is the one compared.
+func peerAllowed(c *net.UnixConn) bool {
+	uid, err := peerCred(c)
+	if errors.Is(err, errNoPeerCred) {
+		return true
+	}
+	return err == nil && uid == os.Geteuid()
 }
 
 func (u *unixListener) Close() error {
