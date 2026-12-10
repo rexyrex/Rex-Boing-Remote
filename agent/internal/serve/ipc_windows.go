@@ -83,8 +83,14 @@ func listen(dir string) (listener, error) {
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PIPE_BUSY) {
 			// The name is taken: by our own serve, or by someone else.
-			if c, derr := dial(dir, time.Second); derr == nil {
+			c, derr := dial(dir, time.Second)
+			if derr == nil {
 				c.Close()
+				return nil, ErrRunning
+			}
+			if errors.Is(derr, windows.ERROR_FILE_NOT_FOUND) {
+				// Gone between the two calls: a serve that was stopping
+				// has closed it. Run tries again in a moment.
 				return nil, ErrRunning
 			}
 			return nil, fmt.Errorf("the pipe %s already exists and is not this user's", name)
@@ -126,12 +132,12 @@ func (l *pipeListener) Accept() (conn, error) {
 			windows.CloseHandle(h)
 			return nil, errClosed
 		}
-		if err == nil {
-			// The next instance is made while this one still holds the
-			// name, so the name is never free for someone else to take.
-			if next, cerr := createInstance(l.name, l.sa, false); cerr == nil {
-				l.next = next
-			}
+		// The next instance is made while this one still holds the name,
+		// so the name is never free for someone else to take: also when
+		// this one failed (a client that connected and left at once) and
+		// is about to be closed.
+		if next, cerr := createInstance(l.name, l.sa, false); cerr == nil {
+			l.next = next
 		}
 		l.mu.Unlock()
 		if err != nil {
