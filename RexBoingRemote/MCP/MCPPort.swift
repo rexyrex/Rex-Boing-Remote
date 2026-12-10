@@ -122,4 +122,13 @@ final class MCPLocalPort {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         CFMessagePortInvalidate(port)
     }
+
+    /// The port's callback reaches `box` through an unretained pointer: a
+    /// port left registered after this is gone would call into freed
+    /// memory. Both calls are safe from any thread, and again after
+    /// `invalidate()`.
+    deinit {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        CFMessagePortInvalidate(port)
+    }
 }

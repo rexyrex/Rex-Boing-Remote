@@ -100,7 +100,7 @@ enum MCPBridge {
             return callFromShell(rest, relay: relay)
         default:
             if let unknown = rest.first {
-                FileHandle.standardError.write(Data("rex-boing-remote mcp: unknown argument \(unknown); see --help\n".utf8))
+                printError(Data("rex-boing-remote mcp: unknown argument \(unknown); see --help\n".utf8))
                 return 2
             }
             return serve(relay: relay)
@@ -151,17 +151,17 @@ enum MCPBridge {
 
     private static func callFromShell(_ arguments: [String], relay: Relay) -> Int32 {
         guard let tool = arguments.first else {
-            FileHandle.standardError.write(Data("Usage: call <tool> ['{\"argument\": …}']\n".utf8))
+            printError(Data("Usage: call <tool> ['{\"argument\": …}']\n".utf8))
             return 2
         }
         guard MCPTools.tool(named: tool) != nil else {
-            FileHandle.standardError.write(Data("No tool named \(tool). Tools: \(MCPTools.all.map(\.name).joined(separator: ", "))\n".utf8))
+            printError(Data("No tool named \(tool). Tools: \(MCPTools.all.map(\.name).joined(separator: ", "))\n".utf8))
             return 2
         }
         var parsed: JSONValue = [:]
         if arguments.count > 1 {
             guard let value = try? JSONValue.parse(arguments[1]), value.objectValue != nil else {
-                FileHandle.standardError.write(Data("The arguments must be one JSON object.\n".utf8))
+                printError(Data("The arguments must be one JSON object.\n".utf8))
                 return 2
             }
             parsed = value
@@ -353,10 +353,12 @@ enum MCPBridge {
     static func launchApp(demo: Bool) -> Bool {
         let bundle = Bundle.main.bundleURL
         guard bundle.pathExtension == "app" else { return false }
-        FileHandle.standardError.write(Data("rex-boing-remote mcp: starting \(bundle.lastPathComponent) in the background\n".utf8))
+        printError(Data("rex-boing-remote mcp: starting \(bundle.lastPathComponent) in the background\n".utf8))
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         open.arguments = ["-n", "-g", "-j", bundle.path, "--args", launchArgument] + (demo ? ["--demo"] : [])
+        // Not the bridge's stdin, which is the agent's conversation.
+        open.standardInput = FileHandle.nullDevice
         open.standardOutput = FileHandle.nullDevice
         open.standardError = FileHandle.nullDevice
         do {
@@ -367,6 +369,13 @@ enum MCPBridge {
             return false
         }
     }
+}
+
+/// A diagnostic on stderr. `FileHandle.write(_:)` raises an Objective-C
+/// exception when the harness has closed it, which would end the bridge;
+/// `write(contentsOf:)` throws instead, and a line nobody can read is let go.
+private func printError(_ data: Data) {
+    try? FileHandle.standardError.write(contentsOf: data)
 }
 
 /// Writes whole lines to stdout, one writer at a time.
@@ -383,10 +392,9 @@ private final class LineWriter: @unchecked Sendable {
             var offset = 0
             while offset < raw.count {
                 let written = Darwin.write(STDOUT_FILENO, base + offset, raw.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    return
-                }
+                if written < 0, errno == EINTR { continue }
+                // An error, or nothing written at all, would never get further.
+                if written <= 0 { return }
                 offset += written
             }
         }
