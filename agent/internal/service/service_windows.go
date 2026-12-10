@@ -85,9 +85,8 @@ func Install(agentPath, dir string) wire.Result {
 	if serve.Stop(dir, time.Second) == nil {
 		serve.WaitStopped(dir, 5*time.Second)
 	}
-	schtasks("/Run", "/TN", TaskName) // fails when no one is signed in; the trigger starts it later
 	details := map[string]string{"manager": "task", "task": TaskName}
-	if st, ok := serve.WaitRunning(dir, 8*time.Second); ok {
+	if st, ok := startTask(dir, 8*time.Second); ok {
 		details["running"] = "yes"
 		return wire.Result{OK: true, Details: details, Message: fmt.Sprintf(
 			"Keeping history: the agent samples every %g s in the background and keeps %s, as the scheduled task %q. "+
@@ -134,8 +133,36 @@ func Restart(dir string) (bool, error) {
 	if serve.Stop(dir, 2*time.Second) == nil {
 		serve.WaitStopped(dir, 5*time.Second)
 	}
-	schtasks("/Run", "/TN", TaskName) // no one signed in: the next sign-in starts it
+	startTask(dir, 8*time.Second) // no one signed in: the next sign-in starts it
 	return true, nil
+}
+
+// startTask runs the task and waits up to timeout for its serve to answer.
+//
+// A serve that was just asked to stop has closed its endpoint by the time
+// WaitStopped returns, but its process may take a moment more to end, and
+// until it has, Task Scheduler counts the task as running and drops a run
+// request (IgnoreNew). So the request is repeated until a serve answers. A
+// repeat that comes while the new serve is still starting is dropped the
+// same way, which does no harm. schtasks fails at once when this user has
+// no session to run the task in; the sign-in trigger starts it later.
+func startTask(dir string, timeout time.Duration) (serve.Status, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := schtasks("/Run", "/TN", TaskName); err != nil {
+			return serve.Status{}, false
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return serve.Status{}, false
+		}
+		if st, ok := serve.WaitRunning(dir, min(2*time.Second, left)); ok {
+			return st, true
+		}
+		if time.Now().After(deadline) {
+			return serve.Status{}, false
+		}
+	}
 }
 
 // Describe explains the service's state for doctor.

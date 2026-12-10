@@ -123,6 +123,12 @@ func Install(agentPath, dir string) wire.Result {
 	if err := writeAtomic(path, []byte(unitText(agentPath)), 0o644); err != nil {
 		return fail("install-failed", "Cannot write %s: %v", path, err)
 	}
+	// A serve started by hand would keep the endpoint, so the unit's own
+	// would find it taken and exit, leaving the service stopped while the
+	// hand-started one ran on with its old binary and settings: replace
+	// it. (The unit's own serve, if it runs, stops here as it would on
+	// the restart.)
+	stopRunning(dir)
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", unitName}, {"restart", unitName}} {
 		if out, err := systemctl(args...); err != nil {
 			return fail("install-failed", "systemctl --user %s failed: %s", strings.Join(args, " "), firstLine(out, err))
