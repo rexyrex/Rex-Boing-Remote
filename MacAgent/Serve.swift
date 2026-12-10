@@ -8,6 +8,11 @@ import RexBoingKit
 
 enum Background {
     static let defaultInterval = 2.0
+    /// How often the process table is read, as the Go agent does (and
+    /// PROTOCOL.md says): every table goes into the quarter hour's usage, so
+    /// each one measuring fifteen seconds covers the hour at a third of the
+    /// scans the sampler's own six-second default would take.
+    static let processEvery: TimeInterval = 15
     static let saveEvery: TimeInterval = 10 * 60
     /// A retention longer than a week makes a file of several megabytes,
     /// written less often.
@@ -263,6 +268,8 @@ final class BackgroundServer: @unchecked Sendable {
         rings = HistoryRings(interval: interval)
         rings.tracksUsage = true
         rings.setKeepDays(Background.keepDays)
+        // Before the first tick, so no queue is reading it yet.
+        sampler.backgroundProcessInterval = Background.processEvery
     }
 
     static func run(interval requested: Double) -> Never {
@@ -360,15 +367,15 @@ final class BackgroundServer: @unchecked Sendable {
         var sample = snapshot.wireSample(full: false)
         sample.resync = resync
         rings.add(sample)
-        // The sampler re-reads processes on its own every few seconds (every
-        // 6 at the default 2), each table measuring the time since the one
-        // before. Every new table goes in: usage adds up the seconds the
-        // tables cover, so a table left out would take what processes did in
-        // its seconds out of the totals. A table the sampler only carried
-        // over keeps the time it was read (compared for a change, not an
-        // increase, so a wall clock set back doesn't hold tables up); one
-        // whose window spans a sleep or a clock step has no valid rates, and
-        // the sampler gives it 31 seconds.
+        // The sampler re-reads processes on its own every `processEvery`
+        // seconds or so (the nearest tick to it), each table measuring the
+        // time since the one before. Every new table goes in: usage adds up
+        // the seconds the tables cover, so a table left out would take what
+        // processes did in its seconds out of the totals. A table the
+        // sampler only carried over keeps the time it was read (compared for
+        // a change, not an increase, so a wall clock set back doesn't hold
+        // tables up); one whose window spans a sleep or a clock step has no
+        // valid rates, and the sampler gives it 31 seconds.
         let sampledAt = Int64(snapshot.processes.sampledAt.timeIntervalSince1970 * 1000)
         if sampledAt != lastProcessTable, snapshot.processes.interval > 0, snapshot.processes.interval <= 30,
            let table = snapshot.wireSample(full: true).processes {
