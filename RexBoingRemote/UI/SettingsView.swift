@@ -417,6 +417,11 @@ private struct GeneralSettings: View {
             Toggle("Open at login", isOn: Binding(
                 get: { settings.launchAtLogin },
                 set: { settings.setLaunchAtLogin($0) }))
+            // The switch follows what macOS reports, so a refusal snaps it
+            // back; this says why, rather than leaving it to look ignored.
+            if let problem = settings.launchAtLoginProblem {
+                Text(problem).font(.caption).foregroundStyle(.secondary)
+            }
             AgentAccess(settings: settings)
             UpdatesSection(settings: settings)
             LabeledContent("Data") {
