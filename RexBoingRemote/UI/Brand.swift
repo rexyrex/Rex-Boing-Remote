@@ -230,6 +230,22 @@ extension ThermalMetrics {
     var headlineCelsius: Double? { cpuCelsius ?? socCelsius ?? peakCelsius }
 }
 
+extension Snapshot {
+    /// How long the server had been up when this sample was taken, both
+    /// times by its own clock, so a Mac's clock being off doesn't skew it.
+    /// From the boot time rather than the `system` section's uptime where
+    /// there is one: a Mac's agent sends that section only with full detail,
+    /// so in the menu bar's vitals it stood still at whatever the dashboard
+    /// last saw.
+    var serverUptime: TimeInterval? {
+        if host.bootTime > .distantPast {
+            let uptime = timestamp.timeIntervalSince(host.bootTime)
+            if uptime >= 0 { return uptime }
+        }
+        return extras.system?.uptime
+    }
+}
+
 extension ServerConnection {
     /// The server in one line: model, chip, threads, memory, system, uptime.
     func hostLine(for server: Server) -> String {
@@ -242,7 +258,7 @@ extension ServerConnection {
         if let os = [host.osName, host.osVersion].compactMap({ $0 }).joined(separator: " ").nilIfEmpty {
             parts.append(os)
         }
-        if let uptime = snapshot?.extras.system?.uptime {
+        if let uptime = snapshot?.serverUptime {
             parts.append("up \(Format.duration(uptime))")
         }
         return parts.joined(separator: " · ")

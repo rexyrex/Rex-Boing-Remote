@@ -108,10 +108,8 @@ private struct FleetRow: View {
         } else {
             parts.append(server.destinationLabel)
         }
-        if isLive, let uptime = connection.snapshot?.extras.system?.uptime {
+        if isLive, let uptime = connection.snapshot?.serverUptime {
             parts.append("up \(Format.duration(uptime))")
-        } else if isLive, let boot = connection.snapshot?.host.bootTime, boot > .distantPast {
-            parts.append("up \(Format.duration(Date().timeIntervalSince(boot)))")
         }
         return parts.joined(separator: " · ")
     }

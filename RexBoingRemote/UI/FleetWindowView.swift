@@ -459,7 +459,7 @@ private struct ServerTile: View {
            let os = [host.osName, host.osVersion].compactMap({ $0 }).joined(separator: " ").nilIfEmpty {
             parts.append(os)
         }
-        if isLive, let uptime = connection.snapshot?.extras.system?.uptime {
+        if isLive, let uptime = connection.snapshot?.serverUptime {
             parts.append("up \(Format.duration(uptime))")
         }
         return parts.isEmpty ? server.destinationLabel : parts.joined(separator: " · ")
