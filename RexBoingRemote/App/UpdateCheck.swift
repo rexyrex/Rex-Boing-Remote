@@ -124,9 +124,12 @@ final class UpdateCheck: ObservableObject {
         timer.tolerance = 5 * 60
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        let token = generation
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(10))
-            self?.checkIfDue()
+            // Off and on again meanwhile: the later switch-on has its own.
+            guard let self, self.generation == token else { return }
+            self.checkIfDue()
         }
     }
 
@@ -245,11 +248,14 @@ struct AppRelease: Equatable, Sendable {
         return AppRelease(version: version, page: page)
     }
 
-    /// The page to open, if it is GitHub's over HTTPS. Anything else in the
-    /// answer is ignored in favour of the releases page, so a click can only
-    /// ever open github.com.
+    /// The page to open, if it is one of this repository's releases on
+    /// GitHub, over HTTPS. Anything else in the answer is ignored in favour
+    /// of the releases page, so a click can only ever open those.
     static func trustedPage(_ string: String) -> URL? {
-        guard let url = URL(string: string), url.scheme == "https", url.host == "github.com" else { return nil }
+        let releases = "/rexyrex/Rex-Boing-Remote/releases"
+        guard let url = URL(string: string), url.scheme == "https", url.host == "github.com",
+              url.user == nil, url.port == nil,
+              url.path == releases || url.path.hasPrefix(releases + "/") else { return nil }
         return url
     }
 }
@@ -265,8 +271,9 @@ enum AppVersion {
     }
 
     /// Component by component, as numbers, a missing component counting as
-    /// zero: 1.4 is 1.4.0, 1.10 is newer than 1.9. Anything after a
-    /// component's digits ("1.4.0-beta") is ignored.
+    /// zero: 1.4 is 1.4.0, 1.10 is newer than 1.9. Anything after the
+    /// numbers ("1.4.0-beta.2", "1.4.0+5") is ignored, so a pre-release is
+    /// never newer than its release.
     static func isNewer(_ candidate: String, than current: String) -> Bool {
         guard let a = normalized(candidate).map(components), let b = normalized(current).map(components) else {
             return false
@@ -280,8 +287,8 @@ enum AppVersion {
     }
 
     private static func components(_ version: String) -> [Int] {
-        version.split(separator: ".").map { part in
-            Int(part.prefix { $0.isNumber }) ?? 0
-        }
+        // Cut at the first character that is neither a digit nor a dot:
+        // a suffix's own dots ("beta.2") are not more components.
+        version.prefix { $0.isNumber || $0 == "." }.split(separator: ".").map { Int($0) ?? 0 }
     }
 }

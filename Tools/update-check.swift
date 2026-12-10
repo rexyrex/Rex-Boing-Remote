@@ -9,7 +9,7 @@ import AppKit
 // The notice is only as good as two small pieces of logic: deciding that
 // 1.10.0 is newer than 1.9.2 (a string comparison says otherwise) and reading
 // a release out of the API's JSON while refusing drafts, pre-releases, tags
-// that are not versions, and release pages anywhere but github.com.
+// that are not versions, and release pages anywhere but this repository's.
 @main
 enum UpdateCheckCheck {
     static func main() {
@@ -30,7 +30,11 @@ enum UpdateCheckCheck {
             expect(AppVersion.isNewer(a, than: b), "\(a) should be newer than \(b)")
             expect(!AppVersion.isNewer(b, than: a), "\(b) should not be newer than \(a)")
         }
-        let same: [(String, String)] = [("1.3.0", "1.3.0"), ("v1.3.0", "1.3.0"), ("1.3", "1.3.0"), ("1.4.0-beta", "1.4.0")]
+        let same: [(String, String)] = [
+            ("1.3.0", "1.3.0"), ("v1.3.0", "1.3.0"), ("1.3", "1.3.0"), ("1.4.0-beta", "1.4.0"),
+            // A suffix's own dots are not more of the version.
+            ("1.4.0-beta.2", "1.4.0"), ("1.4.0-rc.1.5", "1.4.0"), ("1.4.0+build.7", "1.4.0"),
+        ]
         for (a, b) in same {
             expect(!AppVersion.isNewer(a, than: b) && !AppVersion.isNewer(b, than: a), "\(a) and \(b) should be equal")
         }
@@ -64,6 +68,10 @@ enum UpdateCheckCheck {
         expect(release("not json") == nil, "garbage is not a release")
         expect(AppRelease.trustedPage("https://github.com/rexyrex/Rex-Boing-Remote/releases") != nil, "github.com over HTTPS is trusted")
         expect(AppRelease.trustedPage("https://github.com.evil.example/") == nil, "a look-alike host is not trusted")
+        expect(AppRelease.trustedPage("https://github.com/someone-else/Rex-Boing-Remote/releases/tag/v9.0.0") == nil
+               && AppRelease.trustedPage("https://github.com/login") == nil
+               && AppRelease.trustedPage("https://github.com/rexyrex/Rex-Boing-Remote/releases-evil") == nil,
+               "only this repository's release pages are trusted")
 
         if failures == 0 {
             print("PASS")
