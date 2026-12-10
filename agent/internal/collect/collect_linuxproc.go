@@ -5,6 +5,7 @@ package collect
 import (
 	"bytes"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -42,7 +43,8 @@ type linuxProcInfo struct {
 type linuxProcState struct {
 	prev     map[linuxProcKey]*linuxProcInfo
 	last     *wire.Processes
-	lastScan time.Time
+	lastScan time.Time // the sample time of the last scan, for the cadence
+	lastRead time.Time // when the last scan actually read /proc, for the rates
 	lastDur  time.Duration
 	uptime   float64 // seconds since boot at lastScan, 0 when unknown
 	zombies  *int
@@ -105,21 +107,26 @@ const linuxProcMinGap = 900 * time.Millisecond
 // command line.
 const linuxProcSettle = 2 * time.Second
 
+// linuxProcMaxGap caps the slow-scan spacing below MaxGap: spaced further
+// apart than that, no two scans could ever measure a rate.
+const linuxProcMaxGap = MaxGap / 2
+
 // sampleProcesses scans /proc at most every linuxProcMinGap (and never more
 // than a tenth of the time, on machines where a scan is slow) and repeats
 // the last table in between.
 func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 	ps := &c.procs
-	gap := linuxProcMinGap
-	if g := 10 * ps.lastDur; g > gap {
-		gap = g
-	}
+	gap := min(max(linuxProcMinGap, 10*ps.lastDur), linuxProcMaxGap)
 	if ps.last != nil && now.Sub(ps.lastScan) < gap {
 		return ps.last
 	}
+	// The rates cover the time between the two reads of /proc, measured
+	// here: the sample's own time comes before every other section, whose
+	// length varies (thermal waits for slow sensors, volumes for network
+	// filesystems).
 	began := time.Now()
-	elapsed := now.Sub(ps.lastScan).Seconds()
-	valid := !ps.lastScan.IsZero() && elapsed > 0 && elapsed <= MaxGap.Seconds()
+	elapsed := began.Sub(ps.lastRead).Seconds()
+	valid := !ps.lastRead.IsZero() && elapsed > 0 && elapsed <= MaxGap.Seconds()
 	if !valid {
 		elapsed = 1
 	}
@@ -239,16 +246,22 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 	if rows == nil {
 		rows = []wire.ProcessRow{}
 	}
+	// A baseline scan measured no rates: interval 0, as on Windows and
+	// macOS, so history does not take its all-zero CPU for a measurement.
+	interval := 0.0
+	if valid {
+		interval = math.Round(elapsed*1000) / 1000
+	}
 	out := &wire.Processes{
 		Count:          len(all),
 		SampledAt:      time.Now().UnixMilli(),
-		Interval:       float64(int(elapsed*1000+0.5)) / 1000,
+		Interval:       interval,
 		GPUAttribution: false,
 		Rows:           rows,
 		Rank:           rank,
 	}
 	ps.zombies = &zombies
-	ps.lastScan, ps.lastDur, ps.last, ps.uptime = now, time.Since(began), out, uptime
+	ps.lastScan, ps.lastRead, ps.lastDur, ps.last, ps.uptime = now, began, time.Since(began), out, uptime
 	c.cpu.procCount, c.cpu.procCountAt = len(all), now
 	return out
 }

@@ -89,6 +89,7 @@ func linuxTPut(t *testing.T, root, rel, content string) {
 func linuxTPause(c *linuxCollector, d time.Duration) {
 	c.window.last = c.window.last.Add(-d)
 	c.procs.lastScan = c.procs.lastScan.Add(-d)
+	c.procs.lastRead = c.procs.lastRead.Add(-d)
 }
 
 func linuxTNear(t *testing.T, what string, got, want, tol float64) {
@@ -1274,9 +1275,19 @@ func TestLinuxSystem(t *testing.T) {
 
 func TestLinuxProcesses(t *testing.T) {
 	c, root := linuxTFixture(t, "linux-intel-hybrid")
-	p := c.Sample(wire.DetailFull).Processes
+	first := c.Sample(wire.DetailFull)
+	p := first.Processes
 	if p == nil || p.Count != 6 || p.GPUAttribution || len(p.Rank["cpu"]) != 0 || len(p.Rank["memory"]) != 4 {
 		t.Fatalf("first scan %+v", p)
+	}
+	// A baseline scan measured no rates, and says so: interval 0, which
+	// history skips.
+	if p.Interval != 0 {
+		t.Errorf("baseline interval = %v", p.Interval)
+	}
+	// The CPU section, read before the scan, carries the scan's counts.
+	if first.CPU.Processes == nil || *first.CPU.Processes != 6 || first.CPU.Zombies == nil || *first.CPU.Zombies != 1 {
+		t.Errorf("full sample counts: processes %v zombies %v", first.CPU.Processes, first.CPU.Zombies)
 	}
 	rows := map[int32]wire.ProcessRow{}
 	for _, r := range p.Rows {
@@ -1357,6 +1368,45 @@ func TestLinuxProcesses(t *testing.T) {
 	}
 	if p.Count != 5 {
 		t.Errorf("count %d", p.Count)
+	}
+
+	// A very slow scan spaces the next ones out, but never so far apart
+	// that no two scans could measure a rate again.
+	c.procs.lastDur = 10 * time.Second
+	linuxTPause(c, linuxProcMaxGap)
+	if p = c.Sample(wire.DetailFull).Processes; p.Interval < linuxProcMaxGap.Seconds() || p.Interval > MaxGap.Seconds() {
+		t.Errorf("after a slow scan: interval %v", p.Interval)
+	}
+
+	// Vitals do not scan: an old zombie count is dropped, not repeated.
+	linuxTPause(c, MaxGap+time.Second)
+	c.procs.lastScan = c.procs.lastScan.Add(-MaxGap - time.Second)
+	if z := c.Sample(wire.DetailVitals).CPU.Zombies; z != nil {
+		t.Errorf("stale zombies %v", *z)
+	}
+}
+
+// Go's monotonic clock stops while the machine is suspended, so a sample
+// after resume looks one second after the last; the suspend check makes
+// it a resync, and RAPL counters reset by the resume give no spike.
+func TestLinuxResyncAfterSuspend(t *testing.T) {
+	c, root := linuxTFixture(t, "linux-intel-hybrid")
+	slept := false
+	c.slept = func() bool { return slept }
+	c.Sample(wire.DetailVitals)
+	linuxTPause(c, time.Second)
+	if s := c.Sample(wire.DetailVitals); s.Resync {
+		t.Fatalf("resync without a suspend")
+	}
+	slept = true
+	linuxTPut(t, root, "sys/class/powercap/intel-rapl:0/energy_uj", "5\n")
+	linuxTPause(c, time.Second)
+	s := c.Sample(wire.DetailVitals)
+	if !s.Resync {
+		t.Errorf("no resync after a suspend")
+	}
+	if s.Power != nil && s.Power.PackageWatts != nil {
+		t.Errorf("package power across a suspend: %v", *s.Power.PackageWatts)
 	}
 }
 

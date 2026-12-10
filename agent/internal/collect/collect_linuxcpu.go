@@ -208,7 +208,9 @@ func (c *linuxCollector) sampleCPU(resync, full bool, now time.Time) *wire.CPU {
 		n := cs.procCount
 		out.Processes = &n
 	}
-	if c.procs.zombies != nil {
+	// Zombies come from the process scan, which vitals skip: an old count
+	// is left out rather than repeated as if current.
+	if c.procs.zombies != nil && !c.procs.lastScan.IsZero() && now.Sub(c.procs.lastScan) <= MaxGap {
 		z := *c.procs.zombies
 		out.Zombies = &z
 	}

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -29,13 +30,36 @@ func newCollector() Collector {
 		}
 		return ""
 	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
+	// systemctl only answers where systemd runs the machine (sd_booted's
+	// test); in a container that merely ships the binary it fails every
+	// 30 s for nothing.
+	if _, err := exec.LookPath("systemctl"); err == nil && linuxExists("/run/systemd/system") {
 		c.failedUnits = linuxSystemctlFailed
 	}
+	c.slept = linuxSuspendWatch()
 	if r := nvidia.NewReader(); r != nil {
 		c.nvidia = r // never a nil *Reader inside the interface
 	}
 	return c
+}
+
+// linuxSuspendWatch reports, at each call, whether the machine was suspended
+// since the previous one: CLOCK_BOOTTIME keeps counting through a suspend,
+// CLOCK_MONOTONIC (Go's monotonic clock) does not, so the gap between them
+// grows by the time slept.
+func linuxSuspendWatch() func() bool {
+	var last int64
+	have := false
+	return func() bool {
+		var boot, mono unix.Timespec
+		if unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot) != nil || unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono) != nil {
+			return false
+		}
+		offset := boot.Nano() - mono.Nano()
+		slept := have && offset-last > int64(time.Second)
+		last, have = offset, true
+		return slept
+	}
 }
 
 // linuxStatfs sizes a mounted filesystem the way df does.

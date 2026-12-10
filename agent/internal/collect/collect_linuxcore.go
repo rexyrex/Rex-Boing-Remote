@@ -31,6 +31,10 @@ type linuxCollector struct {
 	// readTemp, when set, reads temperature inputs instead of linuxReadInt
 	// (tests make it slow or hang).
 	readTemp func(path string) (int64, bool)
+	// slept, when set, reports whether the machine was suspended since its
+	// previous call. Go's monotonic clock stops during suspend, so Window
+	// alone sees a one-second gap across a night's sleep.
+	slept func() bool
 
 	window Window
 	buf    []byte // scratch for the per-sample /proc reads
@@ -163,6 +167,11 @@ func (c *linuxCollector) Close() {}
 // Sample reads the machine.
 func (c *linuxCollector) Sample(detail wire.Detail) *wire.Sample {
 	interval, resync := c.window.Next(1)
+	if c.slept != nil && c.slept() {
+		// Counters that kept running, or restarted, while the machine slept
+		// (RAPL energy is reset on resume) do not cover this window.
+		resync = true
+	}
 	now := time.Now()
 	full := detail == wire.DetailFull
 	s := &wire.Sample{Interval: interval, Resync: resync}
@@ -188,10 +197,14 @@ func (c *linuxCollector) Sample(detail wire.Detail) *wire.Sample {
 	}, func() { c.mem = linuxMemState{} })
 	c.guard("gpu", func() { s.GPUs = c.sampleGPUs(interval, resync, full) }, func() { c.gpu = linuxGPUState{}; c.rediscoverNext() })
 	c.guard("battery", func() { s.Battery = c.sampleBattery(full) }, c.rediscoverNext)
-	c.guard("thermal", func() { s.Thermal = c.sampleThermal(full, s.GPUs, now) }, func() { c.thermal = linuxThermalState{}; c.rediscoverNext() })
+	// The counters turned into rates over interval (energy, network, disk)
+	// are read before thermal, which may wait up to linuxSensorWait for a
+	// slow sensor: read after it, they would cover a window up to a tenth
+	// of a second longer or shorter than interval says.
 	c.guard("power", func() { s.Power = c.samplePower(interval, resync, s.GPUs, s.Battery) }, func() { c.power = linuxPowerState{}; c.rediscoverNext() })
 	c.guard("network", func() { s.Network = c.sampleNetwork(interval, resync, full, now) }, func() { c.net = linuxNetState{} })
 	c.guard("disk", func() { s.Disk = c.sampleDisk(interval, resync, full, now) }, func() { c.disk.devs, c.disk.volumes = nil, nil })
+	c.guard("thermal", func() { s.Thermal = c.sampleThermal(full, s.GPUs, now) }, func() { c.thermal = linuxThermalState{}; c.rediscoverNext() })
 	// The system facts (restart needed, updates, failed services) change on
 	// the scale of minutes, but the fleet list shows them, and it only asks
 	// for vitals: so vitals carry them too, every half minute.
@@ -203,6 +216,15 @@ func (c *linuxCollector) Sample(detail wire.Detail) *wire.Sample {
 	}
 	if full {
 		c.guard("processes", func() { s.Processes = c.sampleProcesses(now) }, func() { c.procs = linuxProcState{} })
+		if s.CPU != nil && s.Processes != nil {
+			// The scan ran after the CPU section: give it this scan's
+			// counts, not the previous one's.
+			n, z := s.Processes.Count, 0
+			if c.procs.zombies != nil {
+				z = *c.procs.zombies
+			}
+			s.CPU.Processes, s.CPU.Zombies = &n, &z
+		}
 	}
 	if s.Battery != nil && s.Battery.Celsius != nil {
 		if s.Thermal == nil {
