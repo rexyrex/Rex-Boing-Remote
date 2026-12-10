@@ -38,10 +38,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // One copy at a time: a second launch hands over to the first. A demo
         // copy shares nothing with a real one, so each hands over only to its
         // own kind, and the two can run side by side.
+        //
+        // Only to a copy that started before this one: two launched together
+        // (a login item and a manual open, two agents' bridges) would each
+        // see the other and both quit, leaving none.
         let bundleID = Bundle.main.bundleIdentifier ?? ""
+        let current = NSRunningApplication.current
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            .filter { $0.processIdentifier != current.processIdentifier && !$0.isTerminated }
             .filter { Demo.isMarked($0.processIdentifier) == Demo.isActive }
+            .filter { Self.launched($0, before: current) }
         if let running = others.first {
             // The running copy shows its window when it is reopened. A copy
             // an AI agent's bridge started leaves the running one as it is:
@@ -91,6 +97,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Demo.isActive || (settings.openWindowAtLaunch && !store.servers.isEmpty) {
             status?.openWindow()
         }
+    }
+
+    /// Launch order, oldest first; the pid breaks a tie (or a missing date),
+    /// so of any two copies exactly one counts as the elder.
+    private static func launched(_ a: NSRunningApplication, before b: NSRunningApplication) -> Bool {
+        if let da = a.launchDate, let db = b.launchDate, da != db { return da < db }
+        return a.processIdentifier < b.processIdentifier
     }
 
     /// Opening the app again while it runs — from Applications, Spotlight or
