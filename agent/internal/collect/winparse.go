@@ -765,6 +765,71 @@ func winGPUNameKey(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// winGPUNamesMatch compares two GPU names without vendor words: equal, or,
+// when loose, one inside the other.
+func winGPUNamesMatch(x, y string, loose bool) bool {
+	a, b := winGPUNameKey(x), winGPUNameKey(y)
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || (loose && (strings.Contains(a, b) || strings.Contains(b, a)))
+}
+
+// winLHMGPUTemps gives GPUs without a temperature (AMD and Intel; nvidia-smi
+// reads NVIDIA's) the core temperature LibreHardwareMonitor read for them,
+// keyed by its hardware name. Exact names pair first, each reading goes to
+// one GPU only, and the names are tried in a fixed order, so two similar
+// cards neither trade readings nor flicker between samples.
+func winLHMGPUTemps(gpus []wire.GPU, temps map[string]float64) {
+	names := make([]string, 0, len(temps))
+	for n := range temps {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	used := map[string]bool{}
+	for pass := 0; pass < 2; pass++ {
+		for i := range gpus {
+			if gpus[i].Celsius != nil {
+				continue
+			}
+			for _, n := range names {
+				if !used[n] && winGPUNamesMatch(gpus[i].Name, n, pass == 1) {
+					gpus[i].Celsius = wire.F(temps[n])
+					used[n] = true
+					break
+				}
+			}
+		}
+	}
+}
+
+// winHasUnknownLUID reports whether a GPU counter names an adapter that no
+// DXGI adapter matches: after a driver update or a display driver reset
+// (TDR) the adapter comes back under a new LUID.
+func winHasUnknownLUID(adapters []winAdapter, usage map[uint64]*winGPUUsage, maps ...map[uint64]uint64) bool {
+	known := func(k uint64) bool {
+		for i := range adapters {
+			if adapters[i].matches(k) {
+				return true
+			}
+		}
+		return false
+	}
+	for k := range usage {
+		if !known(k) {
+			return true
+		}
+	}
+	for _, m := range maps {
+		for k := range m {
+			if !known(k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // winMergeNvidia folds nvidia-smi readings (temperature, power, fan, clocks,
 // exact VRAM) into the matching DXGI/PDH GPU, by name or, when there is one
 // NVIDIA GPU on each side, by elimination. Unmatched ones are appended.
@@ -808,19 +873,24 @@ func winMergeNvidia(gpus []wire.GPU, nv []wire.GPU) []wire.GPU {
 		}
 		dst.Vendor = "nvidia"
 	}
-	for i := range gpus {
-		if !isNvidia(gpus[i]) {
-			continue
-		}
-		for j := range nv {
-			if used[j] {
+	// Exact names pair first, then one name inside the other ("NVIDIA RTX
+	// A2000 Laptop GPU" and "RTX A2000"). In one pass "RTX 4070" would take
+	// the "RTX 4070 Ti" reading whenever the 4070 came first, and the two
+	// cards would swap.
+	for pass := 0; pass < 2; pass++ {
+		for i := range gpus {
+			if matched[i] || !isNvidia(gpus[i]) {
 				continue
 			}
-			a, b := winGPUNameKey(gpus[i].Name), winGPUNameKey(nv[j].Name)
-			if a != "" && b != "" && (a == b || strings.Contains(a, b) || strings.Contains(b, a)) {
-				merge(&gpus[i], nv[j])
-				used[j], matched[i] = true, true
-				break
+			for j := range nv {
+				if used[j] {
+					continue
+				}
+				if winGPUNamesMatch(gpus[i].Name, nv[j].Name, pass == 1) {
+					merge(&gpus[i], nv[j])
+					used[j], matched[i] = true, true
+					break
+				}
 			}
 		}
 	}
@@ -828,6 +898,16 @@ func winMergeNvidia(gpus []wire.GPU, nv []wire.GPU) []wire.GPU {
 	for i := range gpus {
 		if !matched[i] && isNvidia(gpus[i]) {
 			openG = append(openG, i)
+		}
+	}
+	if len(openG) == 0 {
+		// The counters of an adapter DXGI did not describe come out as a
+		// nameless "GPU" (several are numbered, and cannot be told apart).
+		// A lone one beside a lone nvidia-smi reading is that card.
+		for i := range gpus {
+			if !matched[i] && gpus[i].Vendor == "" && gpus[i].Name == "GPU" {
+				openG = append(openG, i)
+			}
 		}
 	}
 	for j := range nv {
@@ -1141,13 +1221,42 @@ type winAdapterInfo struct {
 const (
 	winIfTypeLoopback = 24  // IF_TYPE_SOFTWARE_LOOPBACK
 	winIfTypeTunnel   = 131 // IF_TYPE_TUNNEL
+	// IF_TYPE_PROP_VIRTUAL: Wintun (WireGuard for Windows, Tailscale,
+	// OpenVPN's wintun mode) and other software-only adapters.
+	winIfTypePropVirtual = 53
 )
+
+var winPDHNameReplacer = strings.NewReplacer("(", "[", ")", "]", "#", "_", "/", "_", `\`, "_")
 
 // winPDHInstanceName spells an adapter description the way the Network
 // Interface performance object names its instance: "Intel(R) Ethernet
 // Connection (7) I219-V #2" becomes "Intel[R] Ethernet Connection [7] I219-V _2".
 func winPDHInstanceName(desc string) string {
-	return strings.NewReplacer("(", "[", ")", "]", "#", "_", "/", "_", `\`, "_").Replace(desc)
+	return winPDHNameReplacer.Replace(desc)
+}
+
+// winVirtualMarkers name VPN and virtual machine adapters whose drivers
+// present them as Ethernet (IfType 6), so the type alone does not give them
+// away: OpenVPN's TAP-Windows (and its NordVPN, ProtonVPN… copies),
+// ZeroTier, and the host side of VMware and VirtualBox networks.
+var winVirtualMarkers = []string{"tap-", "wintun", "wireguard", "tailscale", "openvpn", "zerotier", "nordlynx",
+	"vmware virtual ethernet", "virtualbox host-only", "fortinet ssl vpn", "pangp virtual", "anyconnect"}
+
+// winIsVirtualAdapter reports whether an adapter is a VPN tunnel or a
+// virtual machine network: like a Linux tunnel it is listed, but its
+// traffic is not added to the totals, because the same bytes also cross the
+// physical adapter (encrypted, or NATed for the guest).
+func winIsVirtualAdapter(ifType uint32, description string) bool {
+	if ifType == winIfTypePropVirtual {
+		return true
+	}
+	d := strings.ToLower(description)
+	for _, m := range winVirtualMarkers {
+		if strings.Contains(d, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // winSkipInterface drops pseudo and virtual adapters from network totals.
@@ -1166,7 +1275,12 @@ func winSkipInterface(name string) bool {
 // interface by its adapter's friendly name ("Ethernet", "Wi-Fi") when known.
 func winNetwork(rx, tx []winPDHValue, adapters []winAdapterInfo) (ifaces []wire.Interface, sumRX, sumTX float64) {
 	byName := map[string]*wire.Interface{}
+	virtual := map[string]bool{}
 	var order []string
+	instances := make([]string, len(adapters)) // spelled once, not once per counter value
+	for i := range adapters {
+		instances[i] = winPDHInstanceName(adapters[i].Description)
+	}
 	add := func(vals []winPDHValue, isRX bool) {
 		for _, v := range vals {
 			if winSkipInterface(v.Name) || math.IsNaN(v.Value) || v.Value < 0 {
@@ -1174,7 +1288,7 @@ func winNetwork(rx, tx []winPDHValue, adapters []winAdapterInfo) (ifaces []wire.
 			}
 			var a *winAdapterInfo
 			for i := range adapters {
-				if strings.EqualFold(winPDHInstanceName(adapters[i].Description), v.Name) {
+				if strings.EqualFold(instances[i], v.Name) {
 					a = &adapters[i]
 					break
 				}
@@ -1184,6 +1298,11 @@ func winNetwork(rx, tx []winPDHValue, adapters []winAdapterInfo) (ifaces []wire.
 			}
 			it := byName[v.Name]
 			if it == nil {
+				if a != nil {
+					virtual[v.Name] = winIsVirtualAdapter(a.IfType, a.Description)
+				} else {
+					virtual[v.Name] = winIsVirtualAdapter(0, v.Name)
+				}
 				it = &wire.Interface{Name: v.Name, Up: true}
 				if a != nil {
 					if a.FriendlyName != "" {
@@ -1209,8 +1328,10 @@ func winNetwork(rx, tx []winPDHValue, adapters []winAdapterInfo) (ifaces []wire.
 	sort.Strings(order)
 	for _, n := range order {
 		it := byName[n]
-		sumRX += it.RX
-		sumTX += it.TX
+		if !virtual[n] {
+			sumRX += it.RX
+			sumTX += it.TX
+		}
 		ifaces = append(ifaces, *it)
 	}
 	return ifaces, sumRX, sumTX
@@ -1218,23 +1339,32 @@ func winNetwork(rx, tx []winPDHValue, adapters []winAdapterInfo) (ifaces []wire.
 
 // winPrimaryAdapter picks the adapter that carries the default route (up,
 // with a gateway, lowest metric), else the first up physical adapter with an
-// IPv4 address. It returns the friendly name and IPv4 address.
+// IPv4 address. VPN and virtual machine adapters count only when nothing
+// else qualifies: a full-tunnel VPN carries the default route too, but the
+// machine's own address is the one on its physical network. It returns the
+// friendly name and IPv4 address.
 func winPrimaryAdapter(adapters []winAdapterInfo) (name, addr string) {
-	usable := func(a winAdapterInfo) bool {
-		return a.Up && a.IfType != winIfTypeLoopback && a.IfType != winIfTypeTunnel && len(a.IPv4) > 0 && !winSkipInterface(a.Description)
-	}
 	best := -1
-	for i, a := range adapters {
-		if usable(a) && a.HasGateway && (best < 0 || a.Metric < adapters[best].Metric) {
-			best = i
+	for _, allowVirtual := range []bool{false, true} {
+		usable := func(a winAdapterInfo) bool {
+			return a.Up && a.IfType != winIfTypeLoopback && a.IfType != winIfTypeTunnel && len(a.IPv4) > 0 &&
+				!winSkipInterface(a.Description) && (allowVirtual || !winIsVirtualAdapter(a.IfType, a.Description))
 		}
-	}
-	if best < 0 {
 		for i, a := range adapters {
-			if usable(a) {
+			if usable(a) && a.HasGateway && (best < 0 || a.Metric < adapters[best].Metric) {
 				best = i
-				break
 			}
+		}
+		if best < 0 {
+			for i, a := range adapters {
+				if usable(a) {
+					best = i
+					break
+				}
+			}
+		}
+		if best >= 0 {
+			break
 		}
 	}
 	if best < 0 {
@@ -1308,10 +1438,11 @@ func winVirtualization(manufacturer, product, biosVendor string) string {
 		return "virtualbox"
 	case has(m, "parallels") || has(p, "parallels"):
 		return "parallels"
+	// The cloud names are the Linux agent's, so one fleet reads alike.
 	case has(m, "amazon ec2") || has(p, "amazon ec2") || (has(b, "amazon") && has(m, "amazon")):
-		return "amazon"
+		return "aws"
 	case has(m, "google") && has(p, "compute engine"):
-		return "google"
+		return "gcp"
 	case has(m, "xen") || has(p, "hvm domu") || has(b, "xen"):
 		return "xen"
 	case has(m, "qemu") || has(p, "qemu", "kvm", "standard pc (q35", "standard pc (i440fx") || has(m, "nutanix", "digitalocean"):

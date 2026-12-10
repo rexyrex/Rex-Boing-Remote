@@ -239,6 +239,76 @@ func TestWinMergeNvidia(t *testing.T) {
 	if out := winMergeNvidia(nil, nv); len(out) != 1 {
 		t.Errorf("append = %+v", out)
 	}
+
+	// A 4070 and a 4070 Ti: each card gets its own reading, whichever comes
+	// first on either side.
+	pair := []wire.GPU{
+		{Name: "NVIDIA GeForce RTX 4070", Vendor: "nvidia"},
+		{Name: "NVIDIA GeForce RTX 4070 Ti", Vendor: "nvidia"},
+	}
+	smi := []wire.GPU{
+		{Name: "NVIDIA GeForce RTX 4070 Ti", Celsius: wire.F(70)},
+		{Name: "NVIDIA GeForce RTX 4070", Celsius: wire.F(40)},
+	}
+	out = winMergeNvidia(pair, smi)
+	if len(out) != 2 || *out[0].Celsius != 40 || *out[1].Celsius != 70 {
+		t.Errorf("similar names swapped: %+v", out)
+	}
+
+	// Counters of an adapter DXGI did not describe (DXGI failed): the lone
+	// nameless GPU is the lone NVIDIA card, not a second one.
+	orphan := []wire.GPU{{Name: "GPU", Utilization: 0.3, Engines: map[string]float64{"3d": 0.3}}}
+	out = winMergeNvidia(orphan, nv)
+	if len(out) != 1 || out[0].Name != "NVIDIA GeForce RTX 4070" || out[0].Vendor != "nvidia" ||
+		out[0].Utilization != 0.3 || out[0].Celsius == nil {
+		t.Errorf("orphan not merged: %+v", out)
+	}
+	// Two nameless ones cannot be told apart: nvidia-smi's row is added.
+	two := []wire.GPU{{Name: "GPU 1"}, {Name: "GPU 2"}}
+	if out := winMergeNvidia(two, nv); len(out) != 3 || out[0].Celsius != nil || out[1].Celsius != nil {
+		t.Errorf("numbered orphans = %+v", out)
+	}
+}
+
+func TestWinLHMGPUTemps(t *testing.T) {
+	gpus := []wire.GPU{
+		{Name: "AMD Radeon RX 7900 XT", Vendor: "amd"},
+		{Name: "AMD Radeon RX 7900 XTX", Vendor: "amd"},
+		{Name: "NVIDIA GeForce RTX 3060", Vendor: "nvidia", Celsius: wire.F(55)},
+		{Name: "Intel(R) UHD Graphics 770", Vendor: "intel"},
+	}
+	// Map order is random: repeat so a lucky order cannot hide a swap.
+	for i := 0; i < 20; i++ {
+		g := append([]wire.GPU(nil), gpus...)
+		winLHMGPUTemps(g, map[string]float64{
+			"AMD Radeon RX 7900 XTX":  61,
+			"AMD Radeon RX 7900 XT":   48,
+			"NVIDIA GeForce RTX 3060": 99,
+			"Intel UHD Graphics 770":  45,
+		})
+		if *g[0].Celsius != 48 || *g[1].Celsius != 61 || *g[2].Celsius != 55 || g[3].Celsius == nil || *g[3].Celsius != 45 {
+			t.Fatalf("temperatures %v %v %v %v", *g[0].Celsius, *g[1].Celsius, *g[2].Celsius, g[3].Celsius)
+		}
+	}
+	// One reading never serves two cards.
+	g := []wire.GPU{{Name: "AMD Radeon RX 6800"}, {Name: "AMD Radeon RX 6800"}}
+	winLHMGPUTemps(g, map[string]float64{"AMD Radeon RX 6800": 50})
+	if g[0].Celsius == nil || g[1].Celsius != nil {
+		t.Errorf("twins: %+v", g)
+	}
+}
+
+func TestWinHasUnknownLUID(t *testing.T) {
+	adapters := []winAdapter{{Name: "RTX", LUIDLow: 0xD1B6}}
+	if winHasUnknownLUID(adapters, map[uint64]*winGPUUsage{0xD1B6: {}}, map[uint64]uint64{0xD1B6: 1}) {
+		t.Error("known LUID reported unknown")
+	}
+	if !winHasUnknownLUID(adapters, nil, map[uint64]uint64{0xD1B6: 1}, map[uint64]uint64{0xE200: 1}) {
+		t.Error("a new LUID (after a TDR) went unnoticed")
+	}
+	if !winHasUnknownLUID(nil, map[uint64]*winGPUUsage{1: {}}) || winHasUnknownLUID(nil, nil) {
+		t.Error("no adapters")
+	}
 }
 
 func TestWinThermalZones(t *testing.T) {
@@ -353,6 +423,28 @@ func TestWinNetwork(t *testing.T) {
 	if n, a := winPrimaryAdapter(nil); n != "" || a != "" {
 		t.Error("empty")
 	}
+
+	// VPN and virtual machine adapters: listed, but their traffic, which
+	// also crosses the physical adapter, is not added again. Wintun says
+	// IF_TYPE_PROP_VIRTUAL; TAP-Windows, ZeroTier and VMware's host
+	// adapters call themselves Ethernet and are known by name.
+	vpn := append(adapters,
+		winAdapterInfo{Description: "Tailscale Tunnel", FriendlyName: "Tailscale", IfType: 53, Up: true, HasGateway: true, Metric: 5, IPv4: []string{"100.64.0.7"}},
+		winAdapterInfo{Description: "TAP-Windows Adapter V9", FriendlyName: "OpenVPN TAP", IfType: 6, Up: true, IPv4: []string{"10.8.0.2"}},
+		winAdapterInfo{Description: "VMware Virtual Ethernet Adapter for VMnet8", FriendlyName: "VMware Network Adapter VMnet8", IfType: 6, Up: true, IPv4: []string{"192.168.80.1"}},
+	)
+	rx = append(rx, winPDHValue{"Tailscale Tunnel", 400}, winPDHValue{"TAP-Windows Adapter V9", 300},
+		winPDHValue{"VMware Virtual Ethernet Adapter for VMnet8", 200}, winPDHValue{"ZeroTier Virtual Port", 100})
+	ifaces, sumRX, _ = winNetwork(rx, tx, vpn)
+	if sumRX != 1010 || len(ifaces) != 6 {
+		t.Errorf("with VPNs: rx=%v ifaces=%+v", sumRX, ifaces)
+	}
+	if name, addr := winPrimaryAdapter(vpn); name != "Ethernet" || addr != "192.168.1.20" {
+		t.Errorf("primary with a VPN = %q %q", name, addr)
+	}
+	if name, _ := winPrimaryAdapter(vpn[3:4]); name != "Tailscale" {
+		t.Errorf("only a VPN: %q", name)
+	}
 }
 
 func TestWinHostHelpers(t *testing.T) {
@@ -376,8 +468,8 @@ func TestWinHostHelpers(t *testing.T) {
 		{"VMware, Inc.", "VMware7,1", ""}:                     "vmware",
 		{"QEMU", "Standard PC (Q35 + ICH9, 2009)", "SeaBIOS"}: "kvm",
 		{"innotek GmbH", "VirtualBox", ""}:                    "virtualbox",
-		{"Amazon EC2", "t3.micro", "Amazon EC2"}:              "amazon",
-		{"Google", "Google Compute Engine", "Google"}:         "google",
+		{"Amazon EC2", "t3.micro", "Amazon EC2"}:              "aws",
+		{"Google", "Google Compute Engine", "Google"}:         "gcp",
 		{"Xen", "HVM domU", "Xen"}:                            "xen",
 		{"Dell Inc.", "OptiPlex 7090", "Dell Inc."}:           "none",
 	}
