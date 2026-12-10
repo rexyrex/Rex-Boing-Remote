@@ -193,7 +193,17 @@ struct ServerBanner: View {
         if let version = connection.hello?.agent?.version ?? server.agentVersion {
             parts.append("agent \(version)")
         }
-        if server.keepHistory == true { parts.append("keeps history while this Mac is away") }
+        // What the server says once it has, as the History card does: a
+        // server set up to keep history may not be keeping it right now
+        // (on Windows, only while someone is signed in), and one set up
+        // some other way may keep it unasked.
+        let keeps: Bool
+        switch connection.background {
+        case .running: keeps = true
+        case .absent: keeps = false
+        case .unknown: keeps = server.keepHistory == true
+        }
+        if keeps { parts.append("keeps history while this Mac is away") }
         return parts.joined(separator: " · ")
     }
 
