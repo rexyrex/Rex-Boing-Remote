@@ -2,6 +2,7 @@ package nvidia
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -25,17 +26,38 @@ func TestParse(t *testing.T) {
 	if gpus[1].Watts != nil || gpus[1].FanPercent != nil || gpus[1].Utilization != 0 {
 		t.Errorf("N/A fields should be absent: %+v", gpus[1])
 	}
+
+	// strconv takes NaN and Inf, which JSON cannot carry, and nothing here
+	// is negative: all of them are left out like "[N/A]".
+	odd := Parse("Odd GPU, NaN, 0, -5, 8192, Inf, -Inf, nan, +Inf, 1500\n")
+	if len(odd) != 1 {
+		t.Fatalf("got %d gpus", len(odd))
+	}
+	if g := odd[0]; g.Engines != nil || g.MemoryUsed != nil || *g.MemoryTotal != 8192*1024*1024 ||
+		g.Celsius != nil || g.Watts != nil || g.FanPercent != nil || g.ClockMHz != nil || *g.MaxClockMHz != 1500 {
+		t.Errorf("non-finite or negative fields kept: %+v", g)
+	}
+	if _, err := json.Marshal(odd); err != nil {
+		t.Errorf("not encodable: %v", err)
+	}
+
+	// The ten base fields alone (older drivers): no encode/decode engines.
+	if g := Parse("Quadro P2000, 12, 3, 100, 5120, 41, 20.5, 30, 1000, 1700\n"); len(g) != 1 ||
+		g[0].Engines["compute"] != 0.12 || len(g[0].Engines) != 1 || *g[0].MaxClockMHz != 1700 {
+		t.Errorf("base query: %+v", g)
+	}
 }
 
 // fakeSMI stands in for nvidia-smi: each run waits for the answer the test
 // gives it by number (a run stuck in the kernel ignores its context, so the
 // fake does too).
 type fakeSMI struct {
-	mu    sync.Mutex
-	clock time.Time
-	calls []chan answer // one per run, in the order the runs reached the fake
-	next  int           // the first run not yet answered by answerRun
-	r     *Reader
+	mu     sync.Mutex
+	clock  time.Time
+	calls  []chan answer // one per run, in the order the runs reached the fake
+	fields []string      // the --query-gpu fields of each run
+	next   int           // the first run not yet answered by answerRun
+	r      *Reader
 }
 
 type answer struct {
@@ -47,16 +69,17 @@ const smiLine = "NVIDIA GeForce RTX 4090, 78, 30, 10240, 24564, 64, 186.52, 45, 
 
 func newFakeReader() (*Reader, *fakeSMI) {
 	f := &fakeSMI{clock: time.Unix(1_800_000_000, 0)}
-	r := &Reader{path: "nvidia-smi", minInterval: 2 * time.Second}
+	r := &Reader{path: "nvidia-smi", minInterval: 2 * time.Second, fields: query}
 	r.now = func() time.Time {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		return f.clock
 	}
-	r.run = func(ctx context.Context) ([]byte, error) {
+	r.run = func(ctx context.Context, fields string) ([]byte, error) {
 		ch := make(chan answer)
 		f.mu.Lock()
 		f.calls = append(f.calls, ch)
+		f.fields = append(f.fields, fields)
 		f.mu.Unlock()
 		a := <-ch
 		return []byte(a.out), a.err
@@ -259,4 +282,110 @@ func TestReaderAsleep(t *testing.T) {
 		t.Errorf("pre-sleep reading returned after waking: %+v", g)
 	}
 	f.answer(t, answer{out: smiLine})
+}
+
+// After one hang, the reader must not settle into a cycle where the hung
+// run's slot blocks every refresh and the newest good reading is then
+// declared hung: once the run started beside the hung one answers, the
+// refreshes go on every interval as before.
+func TestReaderRecoversAfterHang(t *testing.T) {
+	r, f := newFakeReader()
+	r.GPUs() // run 0 hangs for good
+	f.arrived(t, 0)
+	f.advance(r.hangAfter() + time.Second)
+	if g := r.GPUs(); g != nil {
+		t.Fatalf("hung run's GPUs shown: %+v", g)
+	}
+	f.advance(backoff(1))
+	r.GPUs() // run 1, beside the hung one
+	f.answerRun(t, 1, answer{out: smiLine})
+	if g := r.GPUs(); len(g) != 1 || r.Err() != "" {
+		t.Fatalf("after the second run answered: %+v, err %q", g, r.Err())
+	}
+	for i := 2; i < 12; i++ {
+		f.advance(r.minInterval)
+		g := r.GPUs()
+		if f.started() != i+1 {
+			t.Fatalf("tick %d: %d runs started; refreshes stopped behind the hung run", i, f.started())
+		}
+		if len(g) != 1 || r.Err() != "" {
+			t.Fatalf("tick %d: reading %+v, err %q", i, g, r.Err())
+		}
+		f.answerRun(t, i, answer{out: smiLine})
+	}
+	// The hung run finally returns: ignored, and nothing is counted.
+	f.answerRun(t, 0, answer{err: errors.New("signal: killed")})
+	if g := r.GPUs(); len(g) != 1 || r.Err() != "" {
+		t.Errorf("late hung run disturbed the reading: %+v, err %q", g, r.Err())
+	}
+}
+
+// A run started just before the GPUs went to sleep must not put its
+// reading back after Asleep dropped it.
+func TestReaderAsleepDropsRunInFlight(t *testing.T) {
+	r, f := newFakeReader()
+	r.GPUs()
+	f.answer(t, answer{out: smiLine})
+	f.advance(2 * time.Second)
+	r.GPUs() // run 1 in flight
+	f.arrived(t, 1)
+	if g := r.Asleep(); len(g) != 1 || g[0].Celsius != nil {
+		t.Fatalf("asleep: %+v", g)
+	}
+	f.answerRun(t, 1, answer{out: smiLine})
+	f.advance(10 * time.Second)
+	if g := r.GPUs(); g != nil {
+		t.Errorf("a reading from before the sleep came back: %+v", g)
+	}
+	if f.started() != 3 {
+		t.Errorf("waking did not start a fresh run: %d runs", f.started())
+	}
+	f.answerRun(t, 2, answer{out: smiLine})
+	if g := r.GPUs(); len(g) != 1 {
+		t.Errorf("fresh run after waking: %+v", g)
+	}
+}
+
+// Drivers that predate the encoder and decoder fields refuse the whole
+// query; the reader drops those two fields instead of failing for good.
+func TestReaderOlderDriverFields(t *testing.T) {
+	r, f := newFakeReader()
+	r.GPUs()
+	f.answer(t, answer{out: "Field \"utilization.encoder\" is not a valid field to query.\n\n", err: errors.New("exit status 2")})
+	if r.Err() != "" {
+		t.Errorf("Err() = %q", r.Err())
+	}
+	r.GPUs()
+	if f.started() != 2 {
+		t.Fatalf("no immediate retry: %d runs", f.started())
+	}
+	f.answer(t, answer{out: "Quadro P2000, 12, 3, 100, 5120, 41, 20.5, 30, 1000, 1700\n"})
+	if g := r.GPUs(); len(g) != 1 || g[0].Utilization != 0.12 {
+		t.Errorf("base query reading: %+v", g)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fields[0] != query || f.fields[1] != baseQuery {
+		t.Errorf("fields asked: %q", f.fields)
+	}
+}
+
+func TestReaderSettle(t *testing.T) {
+	r, f := newFakeReader()
+	if !r.Settle(0) {
+		t.Errorf("nothing running, yet not settled")
+	}
+	r.GPUs()
+	f.arrived(t, 0)
+	if r.Settle(20 * time.Millisecond) {
+		t.Errorf("settled while the run was in flight")
+	}
+	go f.answer(t, answer{out: smiLine})
+	if !r.Settle(2*time.Second) || len(r.GPUs()) != 1 {
+		t.Errorf("Settle did not wait for the answer")
+	}
+	var nilReader *Reader
+	if !nilReader.Settle(time.Second) {
+		t.Errorf("nil reader")
+	}
 }

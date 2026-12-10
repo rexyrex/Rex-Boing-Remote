@@ -5,6 +5,7 @@ package nvidia
 import (
 	"context"
 	"errors"
+	"math"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -15,7 +16,14 @@ import (
 	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/wire"
 )
 
-const query = "name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.max.gr,utilization.encoder,utilization.decoder"
+// query asks for every field Parse reads, by position. The encoder and
+// decoder fields come last: drivers that predate them reject the whole query
+// ("Field ... is not a valid field to query"), and the reader then falls
+// back to baseQuery, whose fields every supported driver knows.
+const (
+	query     = baseQuery + ",utilization.encoder,utilization.decoder"
+	baseQuery = "name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.max.gr"
+)
 
 const (
 	// timeout bounds one nvidia-smi run; the process is killed after it.
@@ -37,9 +45,13 @@ type Reader struct {
 	mu          sync.Mutex
 	path        string
 	minInterval time.Duration
-	// run executes nvidia-smi and now reads the clock; tests replace both.
-	run func(ctx context.Context) ([]byte, error)
+	// run executes nvidia-smi with the given --query-gpu fields and now
+	// reads the clock; tests replace both.
+	run func(ctx context.Context, fields string) ([]byte, error)
 	now func() time.Time
+	// fields is the query in use: query, or baseQuery once the driver has
+	// rejected the encoder and decoder fields.
+	fields string
 
 	last    []wire.GPU // the latest good reading; nil after a failure or a hang
 	known   []wire.GPU // the GPUs of the latest good reading, for Asleep
@@ -49,7 +61,8 @@ type Reader struct {
 	retryAt  time.Time // no new run before this after a failure
 	inflight int
 	seq      uint64 // number of the newest run started
-	applied  uint64 // number of the newest run whose result was used
+	done     uint64 // number of the newest run that has returned
+	applied  uint64 // results of runs numbered up to this are not used (any more)
 	hung     uint64 // number of the newest run counted as hung
 	failures int    // consecutive failed or hung runs
 }
@@ -60,9 +73,9 @@ func NewReader() *Reader {
 	if path == "" {
 		return nil
 	}
-	r := &Reader{path: path, minInterval: 2 * time.Second, now: time.Now}
-	r.run = func(ctx context.Context) ([]byte, error) {
-		return exec.CommandContext(ctx, r.path, "--query-gpu="+query, "--format=csv,noheader,nounits").Output()
+	r := &Reader{path: path, minInterval: 2 * time.Second, now: time.Now, fields: query}
+	r.run = func(ctx context.Context, fields string) ([]byte, error) {
+		return exec.CommandContext(ctx, r.path, "--query-gpu="+fields, "--format=csv,noheader,nounits").Output()
 	}
 	return r
 }
@@ -106,7 +119,11 @@ func (r *Reader) GPUs() []wire.GPU {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
-	newestHung := r.inflight > 0 && now.Sub(r.lastRun) > r.hangAfter()
+	// Only the newest run decides whether to wait. Once it has returned,
+	// any run still in flight is an older one already counted as hung, which
+	// must neither hold back the next refresh nor be counted again.
+	running := r.done < r.seq
+	newestHung := running && now.Sub(r.lastRun) > r.hangAfter()
 	if newestHung && r.hung != r.seq {
 		r.hung = r.seq
 		r.failures++
@@ -114,14 +131,36 @@ func (r *Reader) GPUs() []wire.GPU {
 		r.lastErr = "nvidia-smi did not finish within " + r.hangAfter().String()
 		r.retryAt = now.Add(backoff(r.failures))
 	}
-	if (r.inflight == 0 || newestHung) && r.inflight < maxRuns &&
+	if (!running || newestHung) && r.inflight < maxRuns &&
 		now.Sub(r.lastRun) >= r.minInterval && !now.Before(r.retryAt) {
 		r.inflight++
 		r.seq++
 		r.lastRun = now
-		go r.refresh(r.seq)
+		go r.refresh(r.seq, r.fields)
 	}
 	return r.last
+}
+
+// Settle waits up to max for the newest run to return, so a one-off report
+// (doctor) sees its verdict rather than "not asked yet". It reports whether
+// nothing is left running.
+func (r *Reader) Settle(max time.Duration) bool {
+	if r == nil {
+		return true
+	}
+	deadline := time.Now().Add(max)
+	for {
+		r.mu.Lock()
+		running := r.done < r.seq
+		r.mu.Unlock()
+		if !running {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Asleep stands in for GPUs while the caller knows every NVIDIA GPU is
@@ -136,6 +175,10 @@ func (r *Reader) Asleep() []wire.GPU {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.last = nil
+	// A run started before the GPUs slept may still return; its reading (or
+	// its failure, and the backoff that would follow) belongs to before the
+	// sleep and must not be what the first sample after waking shows.
+	r.applied = r.seq
 	var out []wire.GPU
 	for _, g := range r.known {
 		idle := wire.GPU{Name: g.Name, Vendor: g.Vendor}
@@ -157,17 +200,29 @@ func (r *Reader) Err() string {
 	return r.lastErr
 }
 
-func (r *Reader) refresh(seq uint64) {
+func (r *Reader) refresh(seq uint64, fields string) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, err := r.run(ctx)
+	out, err := r.run(ctx, fields)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inflight--
-	if seq < r.applied {
-		return // a hung run that finally returned, after a newer one answered
+	r.done = max(r.done, seq)
+	if seq <= r.applied {
+		// A hung run that finally returned after a newer one answered, or
+		// one Asleep set aside.
+		return
 	}
 	r.applied = seq
+	if err != nil && fields != baseQuery && invalidField(out, err) {
+		// An older driver that does not know the encoder and decoder
+		// fields: ask for the rest from now on, at the next refresh, without
+		// counting this as a failure.
+		r.fields = baseQuery
+		r.last, r.retryAt = nil, time.Time{}
+		r.lastRun = time.Time{}
+		return
+	}
 	var gpus []wire.GPU
 	if err == nil {
 		if gpus = Parse(string(out)); len(gpus) == 0 {
@@ -175,7 +230,10 @@ func (r *Reader) refresh(seq uint64) {
 		}
 	}
 	if err != nil {
-		if seq != r.hung { // a hang was already counted when it was noticed
+		// A run returning after it was counted as hung is not counted
+		// again: every run older than the newest was, and the newest was
+		// if r.hung names it.
+		if seq > r.hung {
 			r.failures++
 		}
 		r.last = nil
@@ -193,6 +251,18 @@ func (r *Reader) refresh(seq uint64) {
 	}
 	r.failures, r.lastErr, r.retryAt = 0, "", time.Time{}
 	r.last, r.known = gpus, gpus
+}
+
+// invalidField reports whether nvidia-smi refused the query because it does
+// not know one of the fields. It says so on stdout ("Field
+// \"utilization.encoder\" is not a valid field to query.") and exits 2.
+func invalidField(out []byte, err error) bool {
+	msg := string(out)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		msg += string(exit.Stderr)
+	}
+	return strings.Contains(msg, "is not a valid field")
 }
 
 // firstLine returns the first non-empty line of b, at most 200 bytes of it.
@@ -224,8 +294,12 @@ func Parse(csv string) []wire.GPU {
 				return nil
 			}
 			v, err := strconv.ParseFloat(f[i], 64)
-			if err != nil {
-				return nil // "[N/A]", "[Not Supported]"
+			// "[N/A]" and "[Not Supported]" do not parse. ParseFloat also
+			// takes "NaN" and "Inf", which JSON cannot carry: one would
+			// cost the whole sample. Nothing nvidia-smi reports here is
+			// negative either.
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return nil
 			}
 			return &v
 		}
