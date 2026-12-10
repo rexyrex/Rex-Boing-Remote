@@ -92,8 +92,9 @@ type winCollector struct {
 	gpuDedVals   map[uint64]uint64
 	gpuShVals    map[uint64]uint64
 
-	adapters []winAdapter
-	dxgiErr  string
+	adapters   []winAdapter
+	adaptersAt time.Time // when DXGI last listed them
+	dxgiErr    string
 
 	nv  *nvidia.Reader
 	lhm *winLHM
@@ -119,8 +120,10 @@ func newCollector() Collector {
 	c := &winCollector{
 		nominal: 1,
 		logged:  map[string]bool{},
-		gpuQ:    winTimedQuery{min: time.Second, max: 10 * time.Second},
-		thermQ:  winTimedQuery{min: 5 * time.Second, max: 30 * time.Second},
+		// Just under a second, so a 1 s stream whose ticks land a
+		// millisecond early does not skip every other GPU collection.
+		gpuQ:   winTimedQuery{min: 900 * time.Millisecond, max: 10 * time.Second},
+		thermQ: winTimedQuery{min: 5 * time.Second, max: 30 * time.Second},
 	}
 	// No "insert a disk" or "drive not ready" dialogs from drive queries.
 	windows.SetErrorMode(windows.SEM_FAILCRITICALERRORS | windows.SEM_NOOPENFILEERRORBOX)
@@ -139,7 +142,7 @@ func newCollector() Collector {
 		if err != nil {
 			c.dxgiErr = err.Error()
 		}
-		c.adapters = a
+		c.adapters, c.adaptersAt = a, time.Now()
 	})
 	c.safe("pdh", c.openPDH)
 	c.nominalMHz = winNominalMHz()
@@ -273,6 +276,17 @@ func (c *winCollector) collectPDH() {
 		c.gpuUsage, c.gpuPerPID = winAggregateGPUEngines(engines)
 		c.gpuDedVals = winSumByLUID(c.gpuDed.values())
 		c.gpuShVals = winSumByLUID(c.gpuShared.values())
+		// A driver update or a display driver reset brings an adapter
+		// back under a new LUID; its counters would show up as a nameless
+		// second GPU beside the old one. List the adapters again then, at
+		// most once a minute (an adapter DXGI never lists costs one
+		// listing a minute).
+		if time.Since(c.adaptersAt) >= time.Minute && winHasUnknownLUID(c.adapters, c.gpuUsage, c.gpuDedVals, c.gpuShVals) {
+			c.adaptersAt = time.Now()
+			if a, err := winDXGIAdapters(); err == nil {
+				c.adapters, c.dxgiErr = a, ""
+			}
+		}
 		// An idle GPU has no engine instances; only a clean collection
 		// makes "no instances" mean 0 % rather than unknown.
 		c.gpuCollected = err == nil || len(engines) > 0
@@ -473,18 +487,7 @@ func (c *winCollector) sampleGPUs(lhm *winLHMReading) []wire.GPU {
 		gpus = winMergeNvidia(gpus, c.nv.GPUs())
 	}
 	if lhm != nil {
-		for i := range gpus {
-			if gpus[i].Celsius != nil {
-				continue
-			}
-			for name, t := range lhm.GPUCelsius {
-				a, b := winGPUNameKey(gpus[i].Name), winGPUNameKey(name)
-				if a != "" && b != "" && (strings.Contains(a, b) || strings.Contains(b, a)) {
-					gpus[i].Celsius = wire.F(t)
-					break
-				}
-			}
-		}
+		winLHMGPUTemps(gpus, lhm.GPUCelsius)
 	}
 	return gpus
 }
@@ -507,9 +510,18 @@ func (c *winCollector) sampleThermal(lhm *winLHMReading, gpus []wire.GPU, full b
 		}
 		return m
 	}
+	// The hottest GPU, as on Linux; LibreHardwareMonitor's core readings
+	// stand in when no GPU could be paired with its reading by name.
 	for _, g := range gpus {
-		if g.Celsius != nil && t.GPUCelsius == nil {
+		if g.Celsius != nil && (t.GPUCelsius == nil || *g.Celsius > *t.GPUCelsius) {
 			t.GPUCelsius = wire.F(*g.Celsius)
+		}
+	}
+	if t.GPUCelsius == nil && lhm != nil {
+		for _, v := range lhm.GPUCelsius {
+			if t.GPUCelsius == nil || v > *t.GPUCelsius {
+				t.GPUCelsius = wire.F(v)
+			}
 		}
 	}
 	t.StorageCelsius = maxOf("Storage")
@@ -602,13 +614,26 @@ func (v *winVolumeCache) get() []wire.Volume {
 		v.running, v.at = true, time.Now()
 		done := make(chan struct{})
 		v.done = done
+		first := !v.loaded
 		go func() {
-			defer close(done)
-			var vols []wire.Volume
-			func() {
+			var once sync.Once
+			signal := func() { once.Do(func() { close(done) }) }
+			defer signal()
+			list := func(remote bool) (vols []wire.Volume) {
 				defer func() { _ = recover() }()
-				vols = winVolumes()
-			}()
+				return winVolumes(remote)
+			}
+			if first {
+				// Local drives first: a mapped drive whose server is gone
+				// can stall for a minute, and must not keep C: out of the
+				// first samples.
+				local := list(false)
+				v.mu.Lock()
+				v.vols, v.loaded = local, true
+				v.mu.Unlock()
+				signal()
+			}
+			vols := list(true)
 			v.mu.Lock()
 			v.vols, v.loaded, v.running = vols, true, false
 			v.mu.Unlock()
@@ -710,7 +735,12 @@ func (c *winCollector) Doctor() []Check {
 	} else {
 		add("GPU utilization", true, fmt.Sprintf("GPU Engine counters available (one collection takes %v)", c.gpuQ.dur.Round(time.Millisecond)), "")
 	}
+	// The first nvidia-smi run started with the collector; its verdict is
+	// what the check is about, so wait for it (nvidia-smi gives up after 5 s).
 	switch {
+	case c.nv != nil && !c.nv.Settle(6*time.Second):
+		add("NVIDIA", false, "nvidia-smi found, but it did not answer within 6 seconds",
+			"Run nvidia-smi on its own: a GPU that stopped responding needs a driver reset or a restart")
 	case c.nv != nil && c.nv.Err() != "":
 		add("NVIDIA", false, "nvidia-smi found, but "+c.nv.Err(),
 			"Run nvidia-smi on its own to see the error; reinstalling the NVIDIA driver fixes a broken installation")

@@ -38,10 +38,13 @@ type winPDHQuery struct {
 	counters []*winPDHCounter
 }
 
-// winPDHCounter is one (usually wildcard) counter in a query.
+// winPDHCounter is one (usually wildcard) counter in a query. buf is kept
+// between collections: GPU Engine's answer runs to hundreds of kilobytes on
+// a busy desktop, every second.
 type winPDHCounter struct {
 	Path string
 	h    uintptr
+	buf  []uint64
 }
 
 func winPdhErr(name string, status uintptr) error {
@@ -105,6 +108,20 @@ func (c *winPDHCounter) values() []winPDHValue {
 	}
 	const format = winPdhFmtDouble | winPdhFmtNoCap100
 	var size, count uint32
+	if len(c.buf) > 0 {
+		// The last buffer usually still fits: one call instead of two.
+		size = uint32(len(c.buf) * 8)
+		st, _, _ := procPdhGetFormattedCounterArrayW.Call(c.h, format, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&c.buf[0])))
+		if uint32(st) == 0 {
+			return winPdhParseItems(c.buf, count)
+		}
+		if uint32(st) != winPdhMoreData {
+			return nil
+		}
+		// Too small now: ask for the size afresh (the size a too-small
+		// call returns is not reliable).
+		size, count = 0, 0
+	}
 	st, _, _ := procPdhGetFormattedCounterArrayW.Call(c.h, format, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), 0)
 	for attempt := 0; attempt < winPdhMaxArrayRetries; attempt++ {
 		if uint32(st) != winPdhMoreData || size == 0 || size > winPdhMaxBufferBytes {
@@ -118,6 +135,7 @@ func (c *winPDHCounter) values() []winPDHValue {
 		size = uint32(len(buf) * 8)
 		st, _, _ = procPdhGetFormattedCounterArrayW.Call(c.h, format, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&buf[0])))
 		if uint32(st) == 0 {
+			c.buf = buf // winPdhParseItems copies the names out, so the buffer can be reused
 			return winPdhParseItems(buf, count)
 		}
 		// PDH_MORE_DATA again: the instance list grew; size holds the new
@@ -128,12 +146,18 @@ func (c *winPDHCounter) values() []winPDHValue {
 	return nil
 }
 
-// close releases the query and all its counters.
+// close releases the query and all its counters. The counters' handles die
+// with the query, so they are cleared too: the collector keeps pointers to
+// them, and values() must find nothing rather than call PDH with a stale
+// handle.
 func (q *winPDHQuery) close() {
 	if q == nil || q.h == 0 {
 		return
 	}
 	procPdhCloseQuery.Call(q.h)
+	for _, c := range q.counters {
+		c.h, c.buf = 0, nil
+	}
 	q.h = 0
 	q.counters = nil
 }

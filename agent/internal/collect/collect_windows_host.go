@@ -164,11 +164,11 @@ func winServiceState(name string) string {
 
 // ---------------------------------------------------------------- volumes
 
-// winVolumes lists fixed and network drives with their sizes. A network
-// drive whose server is unreachable can block GetDiskFreeSpaceExW for many
-// seconds, which is why the collector only calls this from a background
-// goroutine.
-func winVolumes() []wire.Volume {
+// winVolumes lists fixed drives, and network drives when remote is set, with
+// their sizes. A network drive whose server is unreachable can block
+// GetDiskFreeSpaceExW for many seconds, which is why the collector only calls
+// this from a background goroutine.
+func winVolumes(remote bool) []wire.Volume {
 	n, err := windows.GetLogicalDriveStrings(0, nil)
 	if err != nil || n == 0 || n > 4096 {
 		return nil
@@ -197,7 +197,7 @@ func winVolumes() []wire.Volume {
 			continue
 		}
 		kind := windows.GetDriveType(p)
-		if kind != windows.DRIVE_FIXED && kind != windows.DRIVE_REMOTE {
+		if kind != windows.DRIVE_FIXED && (kind != windows.DRIVE_REMOTE || !remote) {
 			continue // removable, optical, RAM disks
 		}
 		var free, total, totalFree uint64
