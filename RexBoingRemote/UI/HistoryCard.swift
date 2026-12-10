@@ -106,7 +106,13 @@ extension HistoryCard {
 /// redraw as it moves: only the rule and the readout observe it.
 @MainActor
 final class HistoryHover: ObservableObject {
-    @Published var date: Date?
+    @Published private(set) var date: Date?
+
+    /// Publishes only a change: the pointer moving over the axis labels
+    /// would otherwise redraw the rules and the readout for nothing.
+    func move(to date: Date?) {
+        if date != self.date { self.date = date }
+    }
 }
 
 /// The points one period shows, and how to draw them.
@@ -139,9 +145,17 @@ struct HistorySeriesSet: Equatable {
         gap = tier.step > 0 ? tier.step * 2.5 : 10
     }
 
-    /// Only a new point, or another period, is worth redrawing for.
+    /// Only a new point, or another period, is worth redrawing for; and in
+    /// the 15-minute view not every new point. One comes each second there,
+    /// and redrawing the graphs, a few thousand marks, takes around a tenth
+    /// of a second each time. Every fifth second moves them on by a sliver
+    /// of their width.
     static func == (lhs: HistorySeriesSet, rhs: HistorySeriesSet) -> Bool {
-        lhs.range == rhs.range && lhs.points.count == rhs.points.count
+        guard lhs.range == rhs.range else { return false }
+        if lhs.range == .minutes15 {
+            return lhs.points.last.map { $0.t / 5000 } == rhs.points.last.map { $0.t / 5000 }
+        }
+        return lhs.points.count == rhs.points.count
             && lhs.points.first?.t == rhs.points.first?.t && lhs.points.last?.t == rhs.points.last?.t
     }
 
@@ -341,9 +355,9 @@ private struct HistoryCharts: View, Equatable {
                                 let plot = geometry[frame]
                                 let x = location.x - plot.origin.x
                                 // Over the axis labels is not over a moment.
-                                hover.date = (0...plot.width).contains(x) ? proxy.value(atX: x, as: Date.self) : nil
+                                hover.move(to: (0...plot.width).contains(x) ? proxy.value(atX: x, as: Date.self) : nil)
                             case .ended:
-                                hover.date = nil
+                                hover.move(to: nil)
                             }
                         }
                 }
