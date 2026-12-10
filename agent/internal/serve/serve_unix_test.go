@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -91,11 +92,16 @@ func TestFallbackEndpointRemoved(t *testing.T) {
 // A peer whose user cannot be read, or is someone else, is refused; only a
 // system with no way to read it at all falls back on the directory.
 func TestPeerCheckFailsClosed(t *testing.T) {
+	// The serve reads peerCred on its own goroutine: it is set once, before
+	// the serve starts, to a function each case swaps atomically.
+	saved := peerCred
+	var cred atomic.Pointer[func(*net.UnixConn) (int, error)]
+	peerCred = func(c *net.UnixConn) (int, error) { return (*cred.Load())(c) }
+	t.Cleanup(func() { peerCred = saved })
+	cred.Store(&saved)
 	dir := shortDir(t)
 	stop := start(t, dir)
 	defer stop()
-	saved := peerCred
-	t.Cleanup(func() { peerCred = saved })
 	for _, c := range []struct {
 		name string
 		cred func(*net.UnixConn) (int, error)
@@ -104,9 +110,9 @@ func TestPeerCheckFailsClosed(t *testing.T) {
 		{"unreadable", func(*net.UnixConn) (int, error) { return 0, errors.New("getsockopt failed") }, false},
 		{"another user", func(*net.UnixConn) (int, error) { return os.Geteuid() + 1, nil }, false},
 		{"no way to tell", func(*net.UnixConn) (int, error) { return 0, errNoPeerCred }, true},
-		{"this user", func(c *net.UnixConn) (int, error) { return saved(c) }, true},
+		{"this user", saved, true},
 	} {
-		peerCred = c.cred
+		cred.Store(&c.cred)
 		_, err := Query(dir, 500*time.Millisecond)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: answered %v, want %v (%v)", c.name, err == nil, c.ok, err)
