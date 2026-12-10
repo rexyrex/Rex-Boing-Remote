@@ -650,12 +650,20 @@ struct HistoryRings: Sendable {
     }
 
     /// Takes in what an agent kept: its points replace this side's over the
-    /// time they cover, and its process tables replace these.
+    /// time they cover, and its process tables, if it sent any, replace
+    /// these.
     mutating func merge(_ wire: WireHistory, now: Date = Date()) {
         load(wire, now: now)
         let nowMS = Int64(now.timeIntervalSince1970 * 1000)
+        // A message without process tables, from an agent that left them out
+        // to stay under 1 MiB or has none yet, says nothing about them: the
+        // ones from its last message stay, for as long as they are kept.
+        guard let tables = wire.processes else {
+            pruneProcesses(now: nowMS)
+            return
+        }
         let cut = nowMS - Int64(processKeep * 1000)
-        processes = (wire.processes ?? [])
+        processes = tables
             .filter { ($0.sampledAt ?? 0) > cut && ($0.sampledAt ?? 0) <= nowMS }
             .sorted { ($0.sampledAt ?? 0) < ($1.sampledAt ?? 0) }
         processBest = nil
