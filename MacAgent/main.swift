@@ -563,12 +563,17 @@ enum Manage {
                 return ManageResult(ok: false, error: "bad-binary", message: "The new agent didn't start.")
             }
             guard rename(temp, installedPath) == 0 else {
-                return ManageResult(ok: false, error: "rename", message: String(cString: strerror(errno)))
+                let message = String(cString: strerror(errno))
+                try? FileManager.default.removeItem(atPath: temp)
+                return ManageResult(ok: false, error: "rename", message: message)
             }
             struct V: Decodable { var version: String }
             let version = (try? JSONDecoder().decode(V.self, from: Data(output.utf8)))?.version ?? "?"
             return ManageResult(ok: true, message: "Updated.", details: ["version": version])
         } catch {
+            // A short write (a full disk) or a binary that won't run: nothing
+            // of it is left behind.
+            try? FileManager.default.removeItem(atPath: temp)
             return ManageResult(ok: false, error: "upgrade-failed", message: error.localizedDescription)
         }
     }
