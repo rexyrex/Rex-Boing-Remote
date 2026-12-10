@@ -91,6 +91,26 @@ final class DashboardWindow: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private let model = FleetWindowModel()
+    private var displaysAwake = true
+
+    override init() {
+        super.init()
+        // Display sleep is said outright rather than left to the window's
+        // occlusion, which need not change with it.
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.displaysAwake = false
+                self?.updateVisibility()
+            }
+        }
+        workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.displaysAwake = true
+                self?.updateVisibility()
+            }
+        }
+    }
 
     /// Shows the window, on `selecting` if a server is named; a window that
     /// is already open otherwise keeps what it was showing.
@@ -110,6 +130,8 @@ final class DashboardWindow: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
+        // A new window is about to be in sight; its occlusion follows.
+        model.isVisible = true
 
         let hosting = NSHostingController(rootView: FleetWindowView(
             fleet: fleet, store: store, settings: settings, model: model, actions: actions))
@@ -154,6 +176,18 @@ final class DashboardWindow: NSObject, NSWindowDelegate {
 
     func close() {
         window?.performClose(nil)
+    }
+
+    /// Minimised, hidden, on another Space or fully covered, the window is
+    /// occluded; the board lets go of full detail until it is back.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        guard let window else { return }
+        let visible = displaysAwake && window.occlusionState.contains(.visible)
+        if model.isVisible != visible { model.isVisible = visible }
     }
 
     func windowWillClose(_ notification: Notification) {

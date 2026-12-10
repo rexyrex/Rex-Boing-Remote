@@ -18,6 +18,11 @@ enum FleetSelection: Hashable {
 @MainActor
 final class FleetWindowModel: ObservableObject {
     @Published var selection: FleetSelection? = .overview
+    /// Whether the window is where anyone can see it: not minimised, hidden,
+    /// on another Space, covered or on a sleeping display. A board out of
+    /// sight gives back its claim on full detail, and the toolbar's
+    /// character stops.
+    @Published var isVisible = true
 }
 
 struct FleetWindowView: View {
@@ -116,7 +121,7 @@ struct FleetWindowView: View {
         if let selected = selectedServer {
             ServerBoard(
                 server: selected.server, connection: selected.connection,
-                settings: settings, openSettings: actions.openSettings)
+                settings: settings, isVisible: model.isVisible, openSettings: actions.openSettings)
                 .id(selected.server.id)
         } else {
             Group {
@@ -145,9 +150,9 @@ struct FleetWindowView: View {
                 if let selected = selectedServer {
                     ServerMascot(
                         character: selected.server.character, connection: selected.connection,
-                        settings: settings)
+                        settings: settings, isVisible: model.isVisible)
                 } else {
-                    FleetMascot(fleet: fleet, settings: settings)
+                    FleetMascot(fleet: fleet, settings: settings, isVisible: model.isVisible)
                 }
             }
             .padding(.horizontal, 4)
@@ -219,12 +224,13 @@ private struct FleetSubtitle: ViewModifier {
 private struct FleetMascot: View {
     @ObservedObject var fleet: Fleet
     @ObservedObject var settings: AppSettings
+    var isVisible: Bool
 
     var body: some View {
         let live = fleet.liveCount > 0
         RexMascot(
             visualizer: settings.fleetCharacter, load: fleet.busiestLoad,
-            animated: settings.animate && live,
+            animated: settings.animate && live && isVisible,
             color: live ? Brand.violet : Color.secondary)
     }
 }
@@ -234,12 +240,13 @@ private struct ServerMascot: View {
     var character: Visualizer
     @ObservedObject var connection: ServerConnection
     @ObservedObject var settings: AppSettings
+    var isVisible: Bool
 
     var body: some View {
         let live = connection.state == .live
         RexMascot(
             visualizer: character, load: connection.snapshot?.cpu.total ?? 0,
-            animated: settings.animate && live,
+            animated: settings.animate && live && isVisible,
             color: live ? Brand.violet : Color.secondary)
     }
 }
@@ -486,21 +493,25 @@ struct ServerBoard: View {
     var server: Server
     @ObservedObject var connection: ServerConnection
     @ObservedObject var settings: AppSettings
+    /// Whether the window is where anyone can see it.
+    var isVisible: Bool
     var openSettings: () -> Void
-    /// Full detail from the server for as long as this board exists.
-    @StateObject private var viewer: ViewerLease
+    /// Full detail from the server for as long as this board exists and its
+    /// window is in sight.
+    @StateObject private var viewer: ViewerClaim
 
     /// About five minutes at the one-second cadence an open dashboard asks
     /// the agent for.
     private static let span = 300
 
     init(server: Server, connection: ServerConnection, settings: AppSettings,
-         openSettings: @escaping () -> Void) {
+         isVisible: Bool, openSettings: @escaping () -> Void) {
         self.server = server
         self.connection = connection
         self.settings = settings
+        self.isVisible = isVisible
         self.openSettings = openSettings
-        _viewer = StateObject(wrappedValue: connection.addViewer())
+        _viewer = StateObject(wrappedValue: ViewerClaim(connection))
     }
 
     private var unit: TemperatureUnit { settings.temperatureUnit }
@@ -535,7 +546,14 @@ struct ServerBoard: View {
         // subtitle follows this server's samples.
         .navigationTitle(server.name)
         .navigationSubtitle(connection.hostLine(for: server))
-        .onAppear { connection.refreshHistory() }
+        .onChange(of: isVisible, initial: true) { _, visible in
+            // A window left minimised all afternoon shouldn't keep the
+            // server sending everything, process table and all, every
+            // second for nobody to see. Back in sight, the board asks
+            // again, and for the history it missed.
+            viewer.hold(visible)
+            if visible { connection.refreshHistory() }
+        }
         .environment(\.dashboardStyle, .window)
         .environment(\.graphSpan, Self.span)
         .environment(\.machineNoun, server.os == "darwin" ? "Mac" : "machine")
@@ -727,3 +745,23 @@ struct ServerBoard: View {
     }
 }
 
+/// A board's claim on its server's full detail: a lease while the window is
+/// in sight, none while it is not. Released with the board, lease and all.
+@MainActor
+private final class ViewerClaim: ObservableObject {
+    private let connection: ServerConnection
+    private var lease: ViewerLease?
+
+    init(_ connection: ServerConnection) {
+        self.connection = connection
+        lease = connection.addViewer()
+    }
+
+    func hold(_ wanted: Bool) {
+        if !wanted {
+            lease = nil
+        } else if lease == nil {
+            lease = connection.addViewer()
+        }
+    }
+}
