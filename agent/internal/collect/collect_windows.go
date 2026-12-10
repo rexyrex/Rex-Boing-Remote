@@ -283,9 +283,11 @@ func (c *winCollector) collectPDH() {
 		// listing a minute).
 		if time.Since(c.adaptersAt) >= time.Minute && winHasUnknownLUID(c.adapters, c.gpuUsage, c.gpuDedVals, c.gpuShVals) {
 			c.adaptersAt = time.Now()
-			if a, err := winDXGIAdapters(); err == nil {
-				c.adapters, c.dxgiErr = a, ""
-			}
+			c.safe("dxgi", func() {
+				if a, err := winDXGIAdapters(); err == nil {
+					c.adapters, c.dxgiErr = a, ""
+				}
+			})
 		}
 		// An idle GPU has no engine instances; only a clean collection
 		// makes "no instances" mean 0 % rather than unknown.
