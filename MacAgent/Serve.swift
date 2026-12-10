@@ -251,7 +251,9 @@ final class BackgroundServer: @unchecked Sendable {
     var interval: Double
     var timer: DispatchSourceTimer?
     var lastProcessTable: Int64 = 0
-    var lastSave = Date()
+    /// By the uptime clock: a wall clock set back would hold saves up until
+    /// it caught up.
+    var lastSave = ProcessInfo.processInfo.systemUptime
     var listenFD: Int32 = -1
     let clients = DispatchSemaphore(value: Background.maxClients)
     var signalSources: [DispatchSourceSignal] = []
@@ -374,8 +376,9 @@ final class BackgroundServer: @unchecked Sendable {
             rings.add(processes: table)
         }
         let every = rings.keepDays > Background.longSaveAfter ? Background.saveLongEvery : Background.saveEvery
-        if Date().timeIntervalSince(lastSave) >= every {
-            lastSave = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastSave >= every {
+            lastSave = uptime
             save()
         }
     }
