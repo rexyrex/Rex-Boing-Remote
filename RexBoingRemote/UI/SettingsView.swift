@@ -152,8 +152,10 @@ private struct ServerDetail: View {
                     Button("Repair…") { repair() }
                         .help("Copies the agent and the key again, using your SSH access.")
                 }
+                // Not for an agent newer than the one bundled, from a newer
+                // copy of the app on another Mac: that would be a downgrade.
                 if server.auth == .appKey, let version = connection.hello?.agent?.version,
-                   version != BundledAgent.version {
+                   version != BundledAgent.version, !AppVersion.isNewer(version, than: BundledAgent.version) {
                     Button("Update Agent") { update() }
                 }
                 if setup.isRunning { ProgressView().controlSize(.small) }
@@ -167,9 +169,26 @@ private struct ServerDetail: View {
         .onChange(of: name) { store.update(server.id) { $0.name = name.isEmpty ? $0.name : name } }
     }
 
+    /// The server as setup needs it. One added by pairing code was never
+    /// asked its architecture, which updating its agent needs (and Repair,
+    /// the way out the update would point to, isn't offered for it); its
+    /// agent says it in every hello.
+    private var target: Server {
+        var target = server
+        if target.arch == nil { target.arch = connection.hello?.agent?.arch }
+        return target
+    }
+
+    /// Keeps an architecture learnt from the agent, so the next update
+    /// needn't wait for a connection.
+    private func rememberArch() {
+        guard server.arch == nil, let arch = target.arch else { return }
+        store.update(server.id) { $0.arch = arch }
+    }
+
     private var agentLine: String {
         let version = connection.hello?.agent?.version ?? server.agentVersion ?? "unknown"
-        let os = [server.os, server.arch].compactMap { $0 }.joined(separator: " ")
+        let os = [server.os, target.arch].compactMap { $0 }.joined(separator: " ")
         let auth = server.auth == .appKey ? "restricted key" : "your SSH setup"
         return "\(version) · \(os) · \(auth)"
     }
@@ -195,7 +214,8 @@ private struct ServerDetail: View {
         message = nil
         Task {
             do {
-                let (reply, upgraded) = try await setup.setBackgroundHistory(server, enabled: enabled)
+                rememberArch()
+                let (reply, upgraded) = try await setup.setBackgroundHistory(target, enabled: enabled)
                 var text = reply
                 store.update(server.id) {
                     $0.keepHistory = enabled
@@ -204,7 +224,7 @@ private struct ServerDetail: View {
                 // Turning history off deleted the server's setting with the
                 // history: put the user's choice back.
                 if enabled, let days = server.historyDays, days > RetentionPicker.defaultDays {
-                    let (retained, alsoUpgraded) = try await setup.setHistoryRetention(server, days: days)
+                    let (retained, alsoUpgraded) = try await setup.setHistoryRetention(target, days: days)
                     text += " " + retained
                     if alsoUpgraded { store.update(server.id) { $0.agentVersion = BundledAgent.version } }
                 }
@@ -222,7 +242,8 @@ private struct ServerDetail: View {
         message = nil
         Task {
             do {
-                let (text, upgraded) = try await setup.setHistoryRetention(server, days: days)
+                rememberArch()
+                let (text, upgraded) = try await setup.setHistoryRetention(target, days: days)
                 store.update(server.id) {
                     $0.historyDays = days > RetentionPicker.defaultDays ? days : nil
                     if upgraded { $0.agentVersion = BundledAgent.version }
@@ -240,7 +261,8 @@ private struct ServerDetail: View {
         message = nil
         Task {
             do {
-                try await setup.upgrade(server)
+                rememberArch()
+                try await setup.upgrade(target)
                 store.update(server.id) { $0.agentVersion = BundledAgent.version }
                 fleet.connection(server.id)?.restart()
                 message = "Updated to \(BundledAgent.version)."
