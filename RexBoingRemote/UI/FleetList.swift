@@ -76,7 +76,7 @@ private struct FleetRow: View {
                 } else {
                     Vital(value: "—", fraction: 0, color: Palette.gpu)
                 }
-                let temperature = snapshot.thermal.cpuCelsius ?? snapshot.thermal.peakCelsius
+                let temperature = snapshot.thermal.headlineCelsius
                 Vital(
                     value: temperature.map { String(format: "%.0f°", Format.temperatureValue($0, unit: unit)) } ?? "—",
                     fraction: (temperature ?? 0) / 100, color: Palette.thermal)

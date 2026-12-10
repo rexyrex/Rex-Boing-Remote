@@ -361,7 +361,7 @@ private struct ServerTile: View {
                     StatTile(label: "GPU",
                              value: snapshot.gpu.available ? Format.percent(snapshot.gpu.utilization) : "—")
                     StatTile(label: "Temp", value: temperature(snapshot),
-                             tint: (snapshot.thermal.cpuCelsius ?? snapshot.thermal.peakCelsius)
+                             tint: snapshot.thermal.headlineCelsius
                                 .flatMap { tint(.temperature($0)) })
                     StatTile(label: "Power",
                              value: (snapshot.power.totalWatts ?? snapshot.power.gpuWatts)
@@ -411,7 +411,7 @@ private struct ServerTile: View {
     }
 
     private func temperature(_ snapshot: Snapshot) -> String {
-        (snapshot.thermal.cpuCelsius ?? snapshot.thermal.peakCelsius)
+        snapshot.thermal.headlineCelsius
             .map { Format.temperature($0, unit: unit) } ?? "—"
     }
 

@@ -212,6 +212,14 @@ struct ServerBanner: View {
     }
 }
 
+extension ThermalMetrics {
+    /// The one temperature a server is summed up by: its CPU's, or where the
+    /// sensors name no CPU its SoC's, and only then the hottest sensor of
+    /// all, which may be a disk. The order the dashboard's strip and the
+    /// History card take them in, so a row and the dashboard agree.
+    var headlineCelsius: Double? { cpuCelsius ?? socCelsius ?? peakCelsius }
+}
+
 extension ServerConnection {
     /// The server in one line: model, chip, threads, memory, system, uptime.
     func hostLine(for server: Server) -> String {

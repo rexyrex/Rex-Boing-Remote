@@ -191,7 +191,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
             value = snapshot.map { $0.gpu.available ? Format.percent($0.gpu.utilization) : "—" } ?? "—"
             template = "100%"
         case .temperature:
-            let celsius = snapshot?.thermal.cpuCelsius ?? snapshot?.thermal.peakCelsius
+            let celsius = snapshot?.thermal.headlineCelsius
             value = celsius.map { String(format: "%.0f°", Format.temperatureValue($0, unit: unit)) } ?? "—"
             template = "100°"
         case .power:
