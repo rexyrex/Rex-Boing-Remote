@@ -32,9 +32,14 @@ fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --key) KEY="${2:-}"; shift 2 ;;
-        --label) LABEL="${2:-}"; shift 2 ;;
-        --version) VERSION="${2:-}"; shift 2 ;;
+        --key|--label|--version)
+            [ $# -ge 2 ] || fail "$1 needs a value."
+            case "$1" in
+                --key) KEY=$2 ;;
+                --label) LABEL=$2 ;;
+                --version) VERSION=$2 ;;
+            esac
+            shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
         -h|--help) sed -n '2,19p' "$0" 2>/dev/null || true; exit 0 ;;
         *) fail "unknown option: $1" ;;
@@ -179,11 +184,13 @@ else
     printf '%s\n' "$KEY" | "$TMP/rex-boing-agent" install >"$TMP/result" || { cat "$TMP/result"; fail "install failed."; }
 fi
 
-# SSH has to be on for the Mac to reach this machine.
+# SSH has to be on for the Mac to reach this machine. A Port line, in
+# sshd_config or a file it includes, means sshd may listen elsewhere. (POSIX
+# classes, not \s: BusyBox and other non-GNU greps don't know it.)
 if [ "$OS" = darwin ]; then
     say "Make sure Remote Login is on: System Settings › General › Sharing › Remote Login."
-elif command -v ss >/dev/null 2>&1 && ! ss -ltn 2>/dev/null | grep -q ':22 \|:22$'; then
-    if ! grep -qiE '^\s*Port\s+[0-9]+' /etc/ssh/sshd_config 2>/dev/null; then
+elif command -v ss >/dev/null 2>&1 && ! ss -ltn 2>/dev/null | grep -qE ':22([[:space:]]|$)'; then
+    if ! grep -qsiE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; then
         say "Note: nothing seems to listen for SSH on port 22. Install and start openssh-server."
     fi
 fi
