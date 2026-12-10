@@ -36,33 +36,41 @@ enum Demo {
             server: Server(
                 id: UUID(uuidString: "6D0D2C3A-0001-4C1E-9E7B-DE0000000001")!,
                 name: "Home server", host: "home-server.local", user: "alex",
-                auth: .appKey, os: "linux", arch: "amd64", agentVersion: "0.1.0",
+                auth: .appKey, os: "linux", arch: "amd64", agentVersion: agentVersion,
                 pinned: true, character: .rex, readout: .cpu),
             agent: .recording("linux-home-server")),
         Machine(
             server: Server(
                 id: UUID(uuidString: "6D0D2C3A-0002-4C1E-9E7B-DE0000000002")!,
                 name: "Gaming PC", host: "gaming-pc.local", user: "alex",
-                auth: .appKey, os: "windows", arch: "amd64", agentVersion: "0.1.0",
+                auth: .appKey, os: "windows", arch: "amd64", agentVersion: agentVersion,
                 pinned: true, character: .ninja, readout: .gpu),
             agent: .recording("windows-gaming-pc")),
         Machine(
             server: Server(
                 id: UUID(uuidString: "6D0D2C3A-0003-4C1E-9E7B-DE0000000003")!,
                 name: "Mac mini", host: "mac-mini.local", user: "alex",
-                auth: .appKey, os: "darwin", arch: "arm64", agentVersion: "0.1.0",
+                auth: .appKey, os: "darwin", arch: "arm64", agentVersion: agentVersion,
                 character: .surf),
             agent: .recording("macos-mac-mini")),
         Machine(
             server: Server(
                 id: UUID(uuidString: "6D0D2C3A-0004-4C1E-9E7B-DE0000000004")!,
                 name: "Raspberry Pi", host: "raspberrypi.local", user: "pi",
-                auth: .appKey, os: "linux", arch: "arm", agentVersion: "0.1.0",
+                auth: .appKey, os: "linux", arch: "arm", agentVersion: agentVersion,
                 character: .chomp),
             agent: .unreachable("ssh: connect to host raspberrypi.local port 22: Operation timed out")),
     ]
 
     static var servers: [Server] { machines.map(\.server) }
+
+    /// The version the made-up servers' agents give: this app's, as a real
+    /// server's would be after setup, so a picture doesn't show agents
+    /// releases behind the app, and Settings offers no update it would only
+    /// refuse. The headless tools, which have no bundle, keep the
+    /// recordings' own.
+    static let agentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        ?? "0.1.0"
 
     /// The agent behind an ssh destination (`user@host` or `host`).
     static func agent(for destination: String) -> Agent? {

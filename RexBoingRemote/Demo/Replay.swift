@@ -13,7 +13,9 @@ import Foundation
 ///
 /// The recording plays forwards, then backwards, over and over, so the
 /// graphs never jump where it would otherwise start again. Its times are
-/// moved to now, keeping the distances they were recorded with.
+/// moved to now, keeping the distances they were recorded with, and the byte
+/// counts since the session began keep adding up the rates played, as they
+/// would, rather than counting down with the recording.
 final class Replay: @unchecked Sendable {
     /// More than 1 plays faster than real time: the figure renderer wants a
     /// minute and a half of history without waiting for it.
@@ -45,6 +47,13 @@ final class Replay: @unchecked Sendable {
     private var interval = 1.0
     private var position = 0
     private var seq: UInt64 = 0
+    /// The session's byte counts so far, by section and key.
+    private var totals: [String: Double] = [:]
+    /// Each count and the rate that adds to it.
+    private static let counters = [
+        ("network", "rxTotal", "rx"), ("network", "txTotal", "tx"),
+        ("disk", "readTotal", "read"), ("disk", "writeTotal", "write"),
+    ]
 
     /// `arguments` are the ssh arguments `AgentSession` was given; the
     /// destination is the one before the remote command.
@@ -121,6 +130,10 @@ final class Replay: @unchecked Sendable {
         startedAt = Date()
         firstUptime = (samples[0]["system"] as? [String: Any])?["uptime"] as? Double
         interval = (hello["interval"] as? Double) ?? 1
+        if var agent = hello["agent"] as? [String: Any] {
+            agent["version"] = Demo.agentVersion
+            hello["agent"] = agent
+        }
         if var host = hello["host"] as? [String: Any], let boot = (host["bootTime"] as? NSNumber)?.doubleValue {
             host["bootTime"] = Int64(boot + shift * 1000)
             hello["host"] = host
@@ -170,6 +183,16 @@ final class Replay: @unchecked Sendable {
             strip(&sample, "thermal", ["sensors", "fans"])
             strip(&sample, "network", ["interfaces"])
             strip(&sample, "disk", ["volumes"])
+        }
+        for (section, total, rate) in Self.counters {
+            guard var values = sample[section] as? [String: Any],
+                  let recorded = (values[total] as? NSNumber)?.doubleValue else { continue }
+            let key = section + "." + total
+            let added = ((values[rate] as? NSNumber)?.doubleValue ?? 0) * interval
+            let count = totals[key].map { $0 + max(0, added) } ?? recorded
+            totals[key] = count
+            values[total] = UInt64(count.rounded())
+            sample[section] = values
         }
         if let firstUptime, var system = sample["system"] as? [String: Any], system["uptime"] != nil {
             system["uptime"] = (firstUptime + now.timeIntervalSince(startedAt)).rounded()
