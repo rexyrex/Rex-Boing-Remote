@@ -11,8 +11,10 @@
 # keys live in a protected file, so for an administrator account run it in an
 # elevated PowerShell.
 #
-# The download is checked against the release's SHA256SUMS. Unlike
-# install.sh, this does not check that file's signature.
+# The download is checked against the release's SHA256SUMS, and that file
+# against the project's signing key when this PC's OpenSSH can verify
+# signatures (8.1 or later, which Windows has shipped since 2019), as
+# install.sh does.
 param(
     [string]$Key = "",
     [string]$Label = "",
@@ -23,6 +25,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $Repo = "rexyrex/Rex-Boing-Remote"
+$Signer = 'rex-boing-remote namespaces="rex-boing-remote" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGC8OLOTRQf2g4C0BGK978SmH6lCfXGb4E7wrN+KlnFf'
 $InstallDir = Join-Path $env:LOCALAPPDATA "RexBoingRemote"
 $Agent = Join-Path $InstallDir "rex-boing-agent.exe"
 
@@ -42,6 +45,45 @@ $arch = if ($machine -eq "ARM64") { "arm64" } else { "amd64" }
 $asset = "rex-boing-agent-windows-$arch.exe"
 $base = if ($Version -eq "latest") { "https://github.com/$Repo/releases/latest/download" } else { "https://github.com/$Repo/releases/download/$Version" }
 
+# Runs a program and returns its exit code and all it printed. Stdin, when
+# given, goes to it byte for byte: PowerShell's own pipe to a program
+# re-encodes text and adds a line break, which would change what a
+# signature covers.
+function Invoke-Program([string]$File, [string]$Arguments, [byte[]]$Stdin) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $File
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    try {
+        if ($null -ne $Stdin) { $p.StandardInput.BaseStream.Write($Stdin, 0, $Stdin.Length) }
+        $p.StandardInput.Close()
+    } catch {
+        # It stopped before reading its input: its exit code says why.
+    }
+    $p.WaitForExit()
+    [pscustomobject]@{ Code = $p.ExitCode; Output = $out.Result + $err.Result }
+}
+
+# Whether ssh-keygen can verify signatures (-Y verify, OpenSSH 8.1). It
+# cannot say its version; the ssh.exe beside it, from the same release,
+# can. Windows 10 before 2019 has 7.7.
+function Test-CanVerify([string]$KeyGen) {
+    $ssh = Join-Path (Split-Path $KeyGen) "ssh.exe"
+    if (-not (Test-Path $ssh)) { return $false }
+    try { $v = (Invoke-Program $ssh "-V" $null).Output } catch { return $false }
+    if ($v -notmatch 'OpenSSH[A-Za-z_]*_(\d+)\.(\d+)') { return $false }
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    return ($major -gt 8) -or ($major -eq 8 -and $minor -ge 1)
+}
+
 $tmp = Join-Path $env:TEMP ("rbr-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
@@ -56,6 +98,34 @@ try {
     }
     Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $tmp "rex-boing-agent.exe")
     Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp "SHA256SUMS")
+
+    $keygen = Get-Command ssh-keygen.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($keygen -and (Test-CanVerify $keygen.Path)) {
+        $sig = Join-Path $tmp "SHA256SUMS.sig"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.sig" -OutFile $sig
+        } catch {
+            throw "Couldn't download the release's signature. Nothing was installed."
+        }
+        $allowed = Join-Path $tmp "allowed_signers"
+        [IO.File]::WriteAllText($allowed, "$Signer`n") # UTF-8 without a byte order mark
+        $sums = [IO.File]::ReadAllBytes((Join-Path $tmp "SHA256SUMS"))
+        $check = $null
+        try {
+            $check = Invoke-Program $keygen.Path "-Y verify -f `"$allowed`" -I rex-boing-remote -n rex-boing-remote -s `"$sig`"" $sums
+        } catch {
+            Write-Host "Couldn't run ssh-keygen to check the signature; relying on the checksum."
+        }
+        if ($check -and $check.Code -eq 0) {
+            Write-Host "Signature checked."
+        } elseif ($check -and $check.Output -match 'unknown option|illegal option|invalid option') {
+            Write-Host "This PC's OpenSSH can't check signatures; relying on the checksum."
+        } elseif ($check) {
+            throw "The release's signature doesn't match. Nothing was installed."
+        }
+    } else {
+        Write-Host "This PC's OpenSSH can't check signatures; relying on the checksum."
+    }
 
     $line = Get-Content (Join-Path $tmp "SHA256SUMS") | Where-Object { $_ -match " $([regex]::Escape($asset))$" } | Select-Object -First 1
     if (-not $line) { throw "No checksum for $asset." }
@@ -88,6 +158,9 @@ try {
     }
 
     $code = & $Agent pair-code
+    if ($LASTEXITCODE -ne 0 -or -not $code) {
+        throw "The agent is installed, but couldn't make a pairing code. Add this server in Rex Boing Remote by its address instead."
+    }
     Write-Host ""
     Write-Host "Installed for $env:USERNAME. Paste this into Rex Boing Remote > Add Server > Set it up from the server:"
     Write-Host ""
