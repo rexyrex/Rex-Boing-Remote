@@ -191,6 +191,9 @@ func (c *linuxCollector) sampleNetwork(interval float64, resync, full bool, now 
 
 	if ns.primaryAt.IsZero() || now.Sub(ns.primaryAt) > 30*time.Second {
 		ns.primary = linuxDefaultRoute(c.path("proc/net/route"))
+		if ns.primary == "" { // an IPv6-only machine
+			ns.primary = linuxDefaultRoute6(c.path("proc/net/ipv6_route"))
+		}
 		ns.local = ""
 		if ns.primary != "" && c.ifaceIPv4 != nil {
 			ns.local = c.ifaceIPv4(ns.primary)
@@ -261,7 +264,36 @@ func linuxDefaultRoute(path string) string {
 	return best
 }
 
-// linuxInterfaceIPv4 returns the first IPv4 address of an interface.
+// linuxDefaultRoute6 returns the interface of the IPv6 default route with
+// the lowest metric. /proc/net/ipv6_route has, in hex: destination, its
+// prefix length, source, its prefix length, next hop, metric, use and
+// reference counts and flags; then the device. The kernel's unreachable
+// default on lo (RTF_REJECT) is no route.
+func linuxDefaultRoute6(path string) string {
+	data, err := linuxReadFile(path)
+	if err != nil {
+		return ""
+	}
+	const rtfUp, rtfReject = 0x1, 0x200
+	best, bestMetric := "", uint64(0)
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 10 || f[1] != "00" || strings.Trim(f[0], "0") != "" || f[9] == "lo" {
+			continue
+		}
+		flags, err1 := strconv.ParseUint(f[8], 16, 32)
+		metric, err2 := strconv.ParseUint(f[5], 16, 32)
+		if err1 != nil || err2 != nil || flags&rtfUp == 0 || flags&rtfReject != 0 {
+			continue
+		}
+		if best == "" || metric < bestMetric {
+			best, bestMetric = f[9], metric
+		}
+	}
+	return best
+}
+
+// linuxInterfaceIPv4 returns an interface's IPv4 address.
 func linuxInterfaceIPv4(name string) string {
 	iface, err := net.InterfaceByName(name)
 	if err != nil {
@@ -271,14 +303,31 @@ func linuxInterfaceIPv4(name string) string {
 	if err != nil {
 		return ""
 	}
+	return linuxPickIPv4(addrs)
+}
+
+// linuxPickIPv4 picks the first IPv4 address that is not link-local
+// (169.254.x.x, what an interface gets when DHCP fails or alongside its
+// real address), else the first one.
+func linuxPickIPv4(addrs []net.Addr) string {
+	first := ""
 	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok {
-			if ip4 := ipn.IP.To4(); ip4 != nil {
-				return ip4.String()
-			}
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip4 := ipn.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		if !ip4.IsLinkLocalUnicast() {
+			return ip4.String()
+		}
+		if first == "" {
+			first = ip4.String()
 		}
 	}
-	return ""
+	return first
 }
 
 // linuxDiskDev is one block device's baseline.
@@ -486,8 +535,16 @@ var (
 func linuxVolumeMounts(mounts []linuxMount) []linuxMount {
 	var out []linuxMount
 	seen := map[string]bool{}
+	// "/" first: when it shares a device or a pool with other mounts (btrfs
+	// subvolumes, ZFS datasets), it is the one kept, whatever the mount order.
+	mounts = append([]linuxMount(nil), mounts...)
+	sort.SliceStable(mounts, func(a, b int) bool { return mounts[a].point == "/" && mounts[b].point != "/" })
 	for _, m := range mounts {
-		if !linuxRealFS[m.fs] {
+		// Inside a Docker or Podman container the root is an overlay:
+		// it is the machine's disk as the agent sees it, as df shows it.
+		// Elsewhere overlays are container layers, never at "/".
+		rootOverlay := m.point == "/" && (m.fs == "overlay" || m.fs == "fuse.fuse-overlayfs")
+		if !linuxRealFS[m.fs] && !rootOverlay {
 			continue
 		}
 		hidden := false
@@ -581,9 +638,9 @@ func (c *linuxCollector) volumeStat(point string, slow bool) (size linuxFSSize, 
 	go func() {
 		s, err := statfs(path)
 		ds.mu.Lock()
-		if err == nil {
-			st.size, st.ok = s, true
-		}
+		// A mount that answers with an error (a stale NFS handle) is left
+		// out; one that does not answer keeps its last size meanwhile.
+		st.size, st.ok = s, err == nil
 		st.pending = false
 		ds.mu.Unlock()
 		close(done)

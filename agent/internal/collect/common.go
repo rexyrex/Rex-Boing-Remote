@@ -62,18 +62,24 @@ func Rank(all []wire.ProcessRow, metrics ...string) (rows []wire.ProcessRow, ran
 	}
 	rank = map[string][]int32{}
 	placed := map[int32]bool{}
-	idx := make([]int, len(all))
+	idx := make([]int, 0, len(all))
 	for m := range metrics {
 		metric := metrics[m]
-		for i := range idx {
-			idx[i] = i
+		// Only rows that can place are sorted: most processes use no GPU,
+		// no energy reading exists on Linux, and few touch the disk in a
+		// given second.
+		idx = idx[:0]
+		for i := range all {
+			if value(&all[i], metric) > 0 {
+				idx = append(idx, i)
+			}
 		}
 		sort.SliceStable(idx, func(a, b int) bool {
 			return value(&all[idx[a]], metric) > value(&all[idx[b]], metric)
 		})
 		var pids []int32
 		for _, i := range idx {
-			if len(pids) == RankDepth || value(&all[i], metric) <= 0 {
+			if len(pids) == RankDepth {
 				break
 			}
 			pids = append(pids, all[i].PID)

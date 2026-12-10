@@ -3,6 +3,9 @@ package collect
 // Unit tests for the Linux text-format parsers.
 
 import (
+	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -257,5 +260,47 @@ func TestLinuxVolumeReserve(t *testing.T) {
 			t.Errorf("%s: total %d available %d used %s, want available %d used %d",
 				c.name, v.Total, v.Available, got, c.avail, c.used)
 		}
+	}
+}
+
+func TestLinuxDefaultRoute6(t *testing.T) {
+	zero := strings.Repeat("0", 32)
+	gw := "fe800000000000000000000000000001"
+	table := strings.Join([]string{
+		// The kernel's unreachable default on lo.
+		zero + " 00 " + zero + " 00 " + zero + " ffffffff 00000001 00000000 00200200       lo",
+		"2a010db8000000000000000000000000 40 " + zero + " 00 " + zero + " 00000100 00000001 00000000 00000001     eth0",
+		zero + " 00 " + zero + " 00 " + gw + " 00000400 00000002 00000000 00450003     eth1",
+		zero + " 00 " + zero + " 00 " + gw + " 00000064 00000002 00000000 00450003     eth0",
+	}, "\n") + "\n"
+	path := filepath.Join(t.TempDir(), "ipv6_route")
+	if err := os.WriteFile(path, []byte(table), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := linuxDefaultRoute6(path); got != "eth0" {
+		t.Errorf("default route %q, want the lower metric's eth0", got)
+	}
+	if got := linuxDefaultRoute6(filepath.Join(t.TempDir(), "none")); got != "" {
+		t.Errorf("no table: %q", got)
+	}
+}
+
+func TestLinuxPickIPv4(t *testing.T) {
+	addr := func(s string) net.Addr {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	if got := linuxPickIPv4([]net.Addr{addr("fe80::1/64"), addr("169.254.7.7/16"), addr("192.168.1.20/24")}); got != "192.168.1.20" {
+		t.Errorf("got %q", got)
+	}
+	if got := linuxPickIPv4([]net.Addr{addr("169.254.7.7/16")}); got != "169.254.7.7" {
+		t.Errorf("link-local only: %q", got)
+	}
+	if got := linuxPickIPv4([]net.Addr{addr("2001:db8::1/64")}); got != "" {
+		t.Errorf("IPv6 only: %q", got)
 	}
 }

@@ -1276,6 +1276,34 @@ func TestLinuxDisk(t *testing.T) {
 	if got := strings.Join(vols, " "); got != "/ /var/lib/docker /var/lib/kubelet /snap" {
 		t.Errorf("runtime mounts %q", got)
 	}
+
+	// Inside a container the root is an overlay, and it is the disk the
+	// agent sees; overlays elsewhere are image layers.
+	vols = nil
+	for _, m := range linuxVolumeMounts([]linuxMount{
+		{majmin: "0:52", root: "/", point: "/", fs: "overlay", source: "overlay"},
+		{majmin: "0:60", root: "/", point: "/var/lib/docker/overlay2/abc/merged", fs: "overlay", source: "overlay"},
+		{majmin: "0:61", root: "/", point: "/mnt/layer", fs: "overlay", source: "overlay"},
+		{majmin: "259:2", root: "/var/lib/docker/containers/abc/hosts", point: "/etc/hosts", fs: "ext4", source: "/dev/nvme0n1p2"},
+	}) {
+		vols = append(vols, m.point)
+	}
+	if got := strings.Join(vols, " "); got != "/" {
+		t.Errorf("container mounts %q", got)
+	}
+
+	// A dataset of the root pool mounted before "/" does not hide it.
+	vols = nil
+	for _, m := range linuxVolumeMounts([]linuxMount{
+		{majmin: "0:30", root: "/", point: "/home", fs: "zfs", source: "rpool/USERDATA/home"},
+		{majmin: "0:26", root: "/", point: "/", fs: "zfs", source: "rpool/ROOT/ubuntu"},
+		{majmin: "0:31", root: "/", point: "/boot", fs: "zfs", source: "bpool/BOOT/ubuntu"},
+	}) {
+		vols = append(vols, m.point)
+	}
+	if got := strings.Join(vols, " "); got != "/ /boot" {
+		t.Errorf("zfs mounts %q", got)
+	}
 }
 
 func linuxTDiskstatsFile(rows ...string) string {
@@ -1331,6 +1359,20 @@ func TestLinuxSlowNetworkStatfs(t *testing.T) {
 			t.Fatal("the mount never came back")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A server that answers with an error (a stale handle) takes the
+	// mount out, rather than leaving its last size up for good.
+	c.statfs = func(path string) (linuxFSSize, error) {
+		if strings.HasSuffix(filepath.ToSlash(path), "/mnt/nas") {
+			return linuxFSSize{}, errors.New("stale file handle")
+		}
+		return linuxFSSize{total: 10 << 30, avail: 5 << 30, free: 5 << 30}, nil
+	}
+	for _, v := range c.readVolumes() {
+		if v.Name == "/mnt/nas" {
+			t.Errorf("a failing mount kept its old size: %+v", v)
+		}
 	}
 }
 
