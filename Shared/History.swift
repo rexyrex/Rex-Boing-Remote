@@ -434,7 +434,10 @@ struct HistoryRings: Sendable {
         guard let at = table.sampledAt, at > 0, let interval = table.interval, interval.isFinite, interval > 0,
               !(table.rows ?? []).isEmpty else { return }
         if tracksUsage { addUsage(table, at: at, interval: interval) }
-        if at < processEnd - Int64(Self.processStep * 1000) {
+        // The clock went back to an earlier quarter hour. Compared by the
+        // window a table falls in, as the Go agent does: a table stamped
+        // exactly on the boundary below belongs to the earlier window.
+        if Self.bucketEnd(at, step: Self.processStep) < processEnd {
             processes.removeAll { ($0.sampledAt ?? 0) >= at }
             processBest = nil
             processEnd = 0
