@@ -25,7 +25,10 @@ private struct ServersSettings: View {
     var addServer: () -> Void
     @State private var selection: Server.ID?
     @StateObject private var setup = Setup()
-    @State private var message: String?
+    /// What the last repair, update or change said, per server: one server's
+    /// error is not another's, and an answer that comes after the selection
+    /// moved on is kept for when it comes back.
+    @State private var messages: [Server.ID: String] = [:]
     @State private var confirmRemove: Server?
     @State private var removeAgent = true
 
@@ -64,7 +67,7 @@ private struct ServersSettings: View {
             if let id = selection, let server = store.server(id), let connection = fleet.connection(id) {
                 ServerDetail(
                     server: server, store: store, fleet: fleet, connection: connection, setup: setup,
-                    message: $message)
+                    message: Binding(get: { messages[id] }, set: { messages[id] = $0 }))
                     .id(id)
                     .padding()
             } else {
