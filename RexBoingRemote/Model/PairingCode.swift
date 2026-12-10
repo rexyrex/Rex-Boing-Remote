@@ -17,6 +17,7 @@ struct PairingCode: Equatable, Sendable {
         case unreadable
         case missing(String)
         case unsafe(String)
+        case newer
 
         var errorDescription: String? {
             switch self {
@@ -28,6 +29,8 @@ struct PairingCode: Equatable, Sendable {
                 return "The pairing code has no \(field)."
             case .unsafe(let field):
                 return "The pairing code's \(field) isn't one Rex Boing Remote will use. Copy the code again from the server, and only paste codes from servers you set up."
+            case .newer:
+                return "The pairing code comes from a newer agent than this copy of Rex Boing Remote understands. Update the app, then paste it again."
             }
         }
     }
@@ -53,6 +56,9 @@ struct PairingCode: Equatable, Sendable {
             var k: [String]?
         }
         guard let raw = try? JSONDecoder().decode(Raw.self, from: data) else { throw Failure.unreadable }
+        // A code of another version may mean something else by the same
+        // fields; without one, it is from before the agents wrote it.
+        if let version = raw.v, version != 1 { throw Failure.newer }
         // Everything in a code ends up on ssh's command line or in the app's
         // known_hosts, and a code is only as trustworthy as wherever it was
         // copied from: a user name like "-oProxyCommand=…" would run a
@@ -181,11 +187,12 @@ struct PairingCode: Equatable, Sendable {
 
 enum KnownHosts {
     /// Removes the lines pinned for a server's alias.
-    static func forget(alias: String) {
-        let path = Paths.knownHosts
+    static func forget(alias: String, file path: URL = Paths.knownHosts) {
         guard let existing = try? String(contentsOf: path, encoding: .utf8) else { return }
         let lines = existing.split(separator: "\n").map(String.init)
             .filter { !$0.hasPrefix(alias + " ") }
         try? (lines.joined(separator: "\n") + "\n").write(to: path, atomically: true, encoding: .utf8)
+        // An atomic write makes a new file, with the default permissions.
+        chmod(path.path, 0o600)
     }
 }

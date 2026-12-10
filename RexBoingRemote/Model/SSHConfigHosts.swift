@@ -57,11 +57,14 @@ enum SSHConfigHosts {
         return (line, "")
     }
 
+    /// A line's arguments, as ssh splits them: by spaces outside quotes, up
+    /// to a "#" that starts one, which begins a comment ("Host web # prod").
     private static func tokens(_ value: String) -> [String] {
         var out: [String] = []
         var current = ""
         var quoted = false
         for character in value {
+            if character == "#", !quoted, current.isEmpty { break }
             if character == "\"" { quoted.toggle(); continue }
             if !quoted && (character == " " || character == "\t") {
                 if !current.isEmpty { out.append(current); current = "" }

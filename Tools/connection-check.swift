@@ -105,6 +105,13 @@ struct ConnectionCheck {
               "host keys that aren't one line of a known type and matching data are dropped (\(injectedKeys?.hostKeys ?? []))")
         check((try? PairingCode.parse(pairingCode(["u": "alex", "a": ["10.0.0.2"], "k": [hostKey + "\n@cert-authority * x"]]))) == nil,
               "a pairing code whose only host key is damaged is refused")
+        do {
+            _ = try PairingCode.parse(pairingCode(["v": 2, "u": "alex", "a": ["10.0.0.2"], "k": [hostKey]]))
+            check(false, "a pairing code of another version is refused")
+        } catch {
+            check((error as? PairingCode.Failure).map { if case .newer = $0 { return true } else { return false } } ?? false,
+                  "a pairing code of another version is refused, saying to update the app")
+        }
 
         // Pinning checks the keys again, and clears out lines of any other
         // shape that an earlier code may have slipped in.
@@ -116,7 +123,21 @@ struct ConnectionCheck {
         let pinnedLines = ((try? String(contentsOf: pinned, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
         check(pinnedLines == ["rbr-old \(hostKey)", "rbr-new \(hostKey)"], "pinning writes only well-formed lines (\(pinnedLines))")
         check((try? forged.pinHostKeys(alias: "*", file: pinned)) == nil, "and never under a pattern")
+        KnownHosts.forget(alias: "rbr-old", file: pinned)
+        var pinnedInfo = stat()
+        stat(pinned.path, &pinnedInfo)
+        check(((try? String(contentsOf: pinned, encoding: .utf8)) ?? "") == "rbr-new \(hostKey)\n" && pinnedInfo.st_mode & 0o777 == 0o600,
+              "forgetting a server leaves the others' lines, readable by this user alone")
         try? FileManager.default.removeItem(at: pinned)
+
+        // Local Network privacy is only diagnosed for local destinations.
+        for local in ["192.168.1.20", "alex@10.0.0.2", "nas.local", "NAS.Local", "fe80::1%en0", "[fe80::1]", "FD7A:115C::53",
+                      "[fd7a:115c:a1e0::53]", "fc00::1", "172.20.0.1"] {
+            check(LocalNetwork.isLocal(local), "\(local) is on the local network")
+        }
+        for remote in ["8.8.8.8", "fdroid.example.com", "fedora.example.com", "nas.tail1a2b3.ts.net", "2001:db8::1", "172.32.0.1"] {
+            check(!LocalNetwork.isLocal(remote), "\(remote) isn't on the local network")
+        }
 
         // What a session that never said hello ended on.
         check(ServerConnection.agentMissing(stderr: "", status: 127)

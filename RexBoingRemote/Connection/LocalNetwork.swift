@@ -9,12 +9,20 @@ import Network
 /// is actually wrong.
 enum LocalNetwork {
     /// Whether a destination looks like it is on the local network: a private
-    /// or link-local address, or a `.local` name.
+    /// or link-local address, or a `.local` name. Names are matched in any
+    /// case, and an IPv6 address with or without brackets.
     static func isLocal(_ destination: String) -> Bool {
-        let host = destination.split(separator: "@").last.map(String.init) ?? destination
-        if host.hasSuffix(".local") { return true }
+        var host = (destination.split(separator: "@").last.map(String.init) ?? destination).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host.hasSuffix(".local") || host.hasSuffix(".local.") { return true }
+        if host.contains(":") {
+            // Link-local fe80::/10, and unique local fc00::/7 (fd… in
+            // practice). Only for addresses: "fdroid.example.com" is a name.
+            return host.hasPrefix("fe8") || host.hasPrefix("fe9") || host.hasPrefix("fea") || host.hasPrefix("feb")
+                || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
         let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return host.hasPrefix("fe80:") || host.hasPrefix("fd") }
+        guard parts.count == 4 else { return false }
         switch (parts[0], parts[1]) {
         case (10, _), (192, 168), (169, 254): return true
         case (172, 16...31): return true
