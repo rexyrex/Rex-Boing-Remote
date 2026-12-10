@@ -252,3 +252,33 @@ func TestRetentionAndExport(t *testing.T) {
 		t.Errorf("no settings file is not the default")
 	}
 }
+
+// serve records each process table once, and none read across a resync:
+// that one is the baseline, and the next tick scans again.
+func TestTableScans(t *testing.T) {
+	var s tableScans
+	t0 := time.Now()
+	table := func(at int64) *wire.Processes { return &wire.Processes{SampledAt: at, Interval: 15} }
+	if !s.due(t0) {
+		t.Fatal("the first scan is not due")
+	}
+	if s.take(table(1), true, t0) != nil || !s.due(t0.Add(2*time.Second)) {
+		t.Fatal("a table across a resync was recorded, or put off the next scan")
+	}
+	if s.take(table(1), false, t0.Add(2*time.Second)) != nil {
+		t.Fatal("the baseline, repeated, was recorded")
+	}
+	if s.take(table(2), false, t0.Add(4*time.Second)) == nil || s.due(t0.Add(10*time.Second)) {
+		t.Fatal("a fresh table was not recorded, or the next scan is due at once")
+	}
+	later := t0.Add(4*time.Second + ProcessEvery)
+	if !s.due(later) || s.take(table(2), false, later) != nil {
+		t.Fatal("a repeated table was recorded twice")
+	}
+	if !s.due(later.Add(2*time.Second)) || s.take(table(3), false, later.Add(2*time.Second)) == nil {
+		t.Fatal("the scan after a repeat was not taken")
+	}
+	if s.take(nil, false, later.Add(4*time.Second)) != nil || s.due(later.Add(6*time.Second)) {
+		t.Fatal("a failed scan is retried every tick")
+	}
+}

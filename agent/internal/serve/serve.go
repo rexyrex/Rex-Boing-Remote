@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -180,7 +181,11 @@ func Run(ctx context.Context, c collect.Collector, opts Options) error {
 }
 
 type server struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// saveMu makes saves one at a time: the sampling loop's and a
+	// retention request's could otherwise finish out of order, and an
+	// older export replace a newer one.
+	saveMu sync.Mutex
 	rec    *history.Recorder
 	status Status
 	dir    string
@@ -193,16 +198,15 @@ func (s *server) sample(ctx context.Context, c collect.Collector, interval float
 	scanner, _ := c.(collect.ProcessScanner)
 	tick := time.NewTicker(time.Duration(interval * float64(time.Second)))
 	defer tick.Stop()
-	var lastScan, lastSave time.Time
-	lastSave = time.Now()
+	var tables tableScans
+	lastSave := time.Now()
 	for {
 		now := time.Now()
 		sample := safeSample(c, s.log)
 		sample.T = now.UnixMilli()
 		var procs *wire.Processes
-		if scanner != nil && now.Sub(lastScan) >= ProcessEvery-time.Second/2 {
-			lastScan = now
-			procs = safeScan(scanner, s.log)
+		if scanner != nil && tables.due(now) {
+			procs = tables.take(safeScan(scanner, s.log), sample.Resync, now)
 		}
 		s.mu.Lock()
 		s.rec.Add(sample)
@@ -226,8 +230,47 @@ func (s *server) sample(ctx context.Context, c collect.Collector, interval float
 	}
 }
 
+// tableScans decides when serve reads the process table, and which tables
+// it records.
+type tableScans struct {
+	last time.Time // when the last table was recorded, or a scan failed
+	at   int64     // the SampledAt of the last table the collector gave
+}
+
+// due reports whether a scan is due at now.
+func (t *tableScans) due(now time.Time) bool {
+	return now.Sub(t.last) >= ProcessEvery-time.Second/2
+}
+
+// take returns the table to record from a scan at now, or nil.
+//
+//   - A table the collector gives again (it scans a slow machine less often
+//     than asked, and repeats its last table in between) was dealt with
+//     already: recording it twice would count its quarter minute twice.
+//     The next tick asks again.
+//   - A table read across a resync (serve's first, or the first after the
+//     machine slept) has no rates worth recording; it is the baseline the
+//     next scan measures from, so the next tick scans again rather than a
+//     quarter minute later.
+func (t *tableScans) take(p *wire.Processes, resync bool, now time.Time) *wire.Processes {
+	switch {
+	case p == nil:
+		t.last = now // a scanner that fails tries again in a quarter minute, not every tick
+		return nil
+	case p.SampledAt == t.at:
+		return nil
+	case resync:
+		t.at = p.SampledAt
+		return nil
+	}
+	t.at, t.last = p.SampledAt, now
+	return p
+}
+
 // save writes everything kept, through a temporary file.
 func (s *server) save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	data := s.rec.Export()
 	s.mu.Unlock()
@@ -260,7 +303,19 @@ func writeFile(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	// The rename is on disk once the directory is: without this, a power
+	// cut soon after can bring the previous file back. (Windows has no
+	// such step for a directory.)
+	if runtime.GOOS != "windows" {
+		if d, err := os.Open(dir); err == nil {
+			d.Sync()
+			d.Close()
+		}
+	}
+	return nil
 }
 
 func (s *server) accept(l listener) {
@@ -324,6 +379,11 @@ func (s *server) handle(c conn) {
 		answer = []byte(`{"type":"error","message":"unknown request"}`)
 	}
 	s.mu.Unlock()
+	if stopping {
+		// The client asked: stop even if it is gone before it reads the
+		// answer.
+		defer s.stop()
+	}
 	if changed {
 		// A shorter retention dropped history: the file should not
 		// bring it back after a crash.
@@ -336,9 +396,6 @@ func (s *server) handle(c conn) {
 		return
 	}
 	io.Copy(io.Discard, io.LimitReader(c, maxRequest))
-	if stopping {
-		s.stop()
-	}
 }
 
 // ask sends one request to the serve for dir and returns its one-line answer.

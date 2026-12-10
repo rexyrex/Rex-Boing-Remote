@@ -119,3 +119,20 @@ func TestPeerCheckFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// A stop request is honoured even when the client hangs up before it
+// reads the answer.
+func TestStopWithoutReadingTheAnswer(t *testing.T) {
+	dir := shortDir(t)
+	stop := start(t, dir)
+	defer stop()
+	c, err := dial(dir, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Write([]byte(`{"want":"stop"}` + "\n"))
+	c.Close()
+	if !WaitStopped(dir, 5*time.Second) {
+		t.Fatal("serve kept running")
+	}
+}
