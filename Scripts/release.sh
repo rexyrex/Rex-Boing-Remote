@@ -42,6 +42,8 @@ preflight() {
     # install.sh carries the signer it checks SHA256SUMS against.
     grep -qxF "SIGNER='$(cat docs/allowed_signers)'" install.sh ||
         fail "install.sh's SIGNER is not the key in docs/allowed_signers."
+    grep -qxF "\$Signer = '$(cat docs/allowed_signers)'" install.ps1 ||
+        fail "install.ps1's \$Signer is not the key in docs/allowed_signers."
     local head tagged
     head=$(git rev-parse HEAD)
     if tagged=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then

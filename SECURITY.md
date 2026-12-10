@@ -95,8 +95,8 @@ the service and deletes the history file.
 - Release files are listed with their SHA-256 in `SHA256SUMS`, which is signed
   with the project key in [docs/allowed_signers](docs/allowed_signers)
   (`ssh-keygen -Y verify -n rex-boing-remote`). `install.sh` and
-  `install.ps1` check the checksum, and `install.sh` checks the signature where
-  OpenSSH 8.1 or later is present.
+  `install.ps1` check the checksum, and the signature where OpenSSH 8.1 or
+  later is present.
 - The app and its macOS agent are signed with Developer ID and notarized. The
   agents the app copies to servers are the ones inside its signed bundle.
 
