@@ -105,10 +105,11 @@ enum Run {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         if let environment { process.environment = environment }
-        let out = Pipe(), err = Pipe(), inPipe = Pipe()
+        let out = Pipe(), err = Pipe()
+        let inPipe = input == nil ? nil : Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = input == nil ? FileHandle.nullDevice : inPipe
+        process.standardInput = inPipe ?? FileHandle.nullDevice
         // Told by the termination handler, not by waitUntilExit() on another
         // thread: that sometimes never returns for a child that has long
         // exited (seen on macOS 27 with children that exit within
@@ -126,20 +127,33 @@ enum Run {
         // block on the other never exits. Only once it runs, though: if it
         // never started, nothing would ever close the pipes, and the readers
         // would wait for an end of file forever.
-        final class Box: @unchecked Sendable { var data = Data() }
+        //
+        // On a timeout the readers may still be at it (something the child
+        // left behind can hold a pipe open), so what they read is handed
+        // over under a lock, and whatever has come by then is what counts.
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+            var data: Data {
+                get { lock.lock(); defer { lock.unlock() }; return value }
+                set { lock.lock(); value = newValue; lock.unlock() }
+            }
+        }
         let outBox = Box(), errBox = Box()
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async {
-            outBox.data = out.fileHandleForReading.readDataToEndOfFile()
+            // readToEnd() throws where readDataToEndOfFile() raises an
+            // Objective-C exception, which nothing here could catch.
+            outBox.data = (try? out.fileHandleForReading.readToEnd()) ?? Data()
             group.leave()
         }
         group.enter()
         DispatchQueue.global().async {
-            errBox.data = err.fileHandleForReading.readDataToEndOfFile()
+            errBox.data = (try? err.fileHandleForReading.readToEnd()) ?? Data()
             group.leave()
         }
-        if let input {
+        if let input, let inPipe {
             DispatchQueue.global().async {
                 try? inPipe.fileHandleForWriting.write(contentsOf: input)
                 try? inPipe.fileHandleForWriting.close()

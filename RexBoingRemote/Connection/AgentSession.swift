@@ -84,7 +84,15 @@ final class AgentSession: @unchecked Sendable {
             return
         }
         process.terminationHandler = { process in exited(process.terminationStatus) }
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            // Nothing will ever write to the pipes or close them, so the
+            // handlers would stay installed, holding them open.
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
         pid = process.processIdentifier
     }
 
@@ -143,6 +151,13 @@ final class AgentSession: @unchecked Sendable {
             let line = buffer[buffer.startIndex..<newline]
             buffer.removeSubrange(buffer.startIndex...newline)
             guard !line.isEmpty else { continue }
+            // A line that came whole in one read is held to the limit too.
+            guard line.count <= Self.maximumLine else {
+                buffer.removeAll()
+                appendError(Data("The server sent a line longer than the protocol allows.\n".utf8))
+                kill()
+                return
+            }
             if stderrSinceOutput == nil { stderrSinceOutput = Data() }
             switch WireMessage.decode(Data(line), decoder: decoder) {
             case .other("history"):
