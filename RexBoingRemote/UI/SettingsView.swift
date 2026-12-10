@@ -3,7 +3,8 @@ import RexBoingKit
 
 struct SettingsView: View {
     @ObservedObject var store: ServerStore
-    @ObservedObject var fleet: Fleet
+    /// Not observed: what shows a server's state watches its connection.
+    var fleet: Fleet
     @ObservedObject var settings: AppSettings
     var addServer: () -> Void
 
@@ -20,7 +21,7 @@ struct SettingsView: View {
 
 private struct ServersSettings: View {
     @ObservedObject var store: ServerStore
-    @ObservedObject var fleet: Fleet
+    var fleet: Fleet
     var addServer: () -> Void
     @State private var selection: Server.ID?
     @StateObject private var setup = Setup()
@@ -60,8 +61,10 @@ private struct ServersSettings: View {
             }
             .frame(width: 200)
             Divider()
-            if let id = selection, let server = store.server(id) {
-                ServerDetail(server: server, store: store, fleet: fleet, setup: setup, message: $message)
+            if let id = selection, let server = store.server(id), let connection = fleet.connection(id) {
+                ServerDetail(
+                    server: server, store: store, fleet: fleet, connection: connection, setup: setup,
+                    message: $message)
                     .id(id)
                     .padding()
             } else {
@@ -109,7 +112,10 @@ private struct StateIndicator: View {
 private struct ServerDetail: View {
     var server: Server
     @ObservedObject var store: ServerStore
-    @ObservedObject var fleet: Fleet
+    /// For acting on the server, looked up when an action finishes: one
+    /// removed meanwhile is not restarted.
+    var fleet: Fleet
+    @ObservedObject var connection: ServerConnection
     @ObservedObject var setup: Setup
     @Binding var message: String?
     @State private var name = ""
@@ -119,9 +125,7 @@ private struct ServerDetail: View {
             TextField("Name", text: $name)
                 .onSubmit { store.update(server.id) { $0.name = name } }
             LabeledContent("Address", value: server.destinationLabel)
-            if let connection = fleet.connection(server.id) {
-                StatusRow(connection: connection)
-            }
+            StatusRow(connection: connection)
             Toggle("Own rex in the menu bar", isOn: Binding(
                 get: { server.pinned },
                 set: { value in store.update(server.id) { $0.pinned = value } }))
@@ -135,11 +139,11 @@ private struct ServerDetail: View {
                 set: { value in store.update(server.id) { $0.readout = value } })) {
                 ForEach(Server.Readout.allCases) { readout in Text(readout.label).tag(readout) }
             }
-            if let connection = fleet.connection(server.id) {
-                BackgroundToggle(server: server, connection: connection, enabled: !setup.isRunning) { setBackground($0) }
-                if server.keepHistory == true {
-                    RetentionPicker(server: server, enabled: !setup.isRunning) { setRetention($0) }
-                }
+            BackgroundToggle(server: server, connection: connection, enabled: !setup.isRunning) { setBackground($0) }
+            // Wherever the switch shows history kept: a server set up to
+            // keep it some other way has a retention to choose too.
+            if BackgroundToggle.keepsHistory(server, connection) {
+                RetentionPicker(server: server, enabled: !setup.isRunning) { setRetention($0) }
             }
             LabeledContent("Agent", value: agentLine)
             HStack {
@@ -148,7 +152,7 @@ private struct ServerDetail: View {
                     Button("Repair…") { repair() }
                         .help("Copies the agent and the key again, using your SSH access.")
                 }
-                if server.auth == .appKey, let version = fleet.connection(server.id)?.hello?.agent?.version,
+                if server.auth == .appKey, let version = connection.hello?.agent?.version,
                    version != BundledAgent.version {
                     Button("Update Agent") { update() }
                 }
@@ -164,7 +168,7 @@ private struct ServerDetail: View {
     }
 
     private var agentLine: String {
-        let version = fleet.connection(server.id)?.hello?.agent?.version ?? server.agentVersion ?? "unknown"
+        let version = connection.hello?.agent?.version ?? server.agentVersion ?? "unknown"
         let os = [server.os, server.arch].compactMap { $0 }.joined(separator: " ")
         let auth = server.auth == .appKey ? "restricted key" : "your SSH setup"
         return "\(version) · \(os) · \(auth)"
@@ -267,9 +271,11 @@ private struct BackgroundToggle: View {
         .disabled(!enabled)
     }
 
+    private var isOn: Bool { Self.keepsHistory(server, connection) }
+
     /// The user's choice, or, for a server whose agent was set up to keep
     /// history some other way, what the server says.
-    private var isOn: Bool {
+    static func keepsHistory(_ server: Server, _ connection: ServerConnection) -> Bool {
         if let choice = server.keepHistory { return choice }
         if case .running = connection.background { return true }
         return false
