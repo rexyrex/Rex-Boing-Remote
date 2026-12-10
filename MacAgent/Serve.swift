@@ -8,7 +8,6 @@ import RexBoingKit
 
 enum Background {
     static let defaultInterval = 2.0
-    static let processEvery: TimeInterval = 15
     static let saveEvery: TimeInterval = 10 * 60
     /// A retention longer than a week makes a file of several megabytes,
     /// written less often.
@@ -252,7 +251,6 @@ final class BackgroundServer: @unchecked Sendable {
     var interval: Double
     var timer: DispatchSourceTimer?
     var lastProcessTable: Int64 = 0
-    var lastProcessScan = Date.distantPast
     var lastSave = Date()
     var listenFD: Int32 = -1
     let clients = DispatchSemaphore(value: Background.maxClients)
@@ -360,14 +358,19 @@ final class BackgroundServer: @unchecked Sendable {
         var sample = snapshot.wireSample(full: false)
         sample.resync = resync
         rings.add(sample)
-        // The sampler re-reads processes every few seconds on its own; one
-        // table every quarter minute is plenty for history.
+        // The sampler re-reads processes on its own every few seconds (every
+        // 6 at the default 2), each table measuring the time since the one
+        // before. Every new table goes in: usage adds up the seconds the
+        // tables cover, so a table left out would take what processes did in
+        // its seconds out of the totals. A table the sampler only carried
+        // over keeps the time it was read (compared for a change, not an
+        // increase, so a wall clock set back doesn't hold tables up); one
+        // whose window spans a sleep or a clock step has no valid rates, and
+        // the sampler gives it 31 seconds.
         let sampledAt = Int64(snapshot.processes.sampledAt.timeIntervalSince1970 * 1000)
-        if sampledAt > lastProcessTable, Date().timeIntervalSince(lastProcessScan) >= Background.processEvery - 0.5,
-           snapshot.processes.interval > 0, snapshot.processes.interval <= 30,
+        if sampledAt != lastProcessTable, snapshot.processes.interval > 0, snapshot.processes.interval <= 30,
            let table = snapshot.wireSample(full: true).processes {
             lastProcessTable = sampledAt
-            lastProcessScan = Date()
             rings.add(processes: table)
         }
         let every = rings.keepDays > Background.longSaveAfter ? Background.saveLongEvery : Background.saveEvery
