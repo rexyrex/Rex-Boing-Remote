@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -141,7 +142,7 @@ func TestParseMoment(t *testing.T) {
 			t.Errorf("%q: %v %v, want %v", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"yesterday", "3 days ago", "25:00", "-1h"} {
+	for _, in := range []string{"yesterday", "3 days ago", "25:00", "-1h", "999999w", "1e30s"} {
 		if _, err := parseMoment(in, now, loc); err == nil {
 			t.Errorf("%q parsed", in)
 		}
@@ -211,3 +212,14 @@ func TestRetentionAndHistoryCommands(t *testing.T) {
 		t.Errorf("--at with --from: %d", code)
 	}
 }
+
+// A result that cannot be written is a failure, whatever it says.
+func TestPrintResultWriteFailure(t *testing.T) {
+	if code := printResult(failingWriter{}, wire.Result{OK: true}); code != 1 {
+		t.Errorf("an unwritten result exited %d", code)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("gone") }

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -92,7 +93,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "install-service":
 		return cmdInstallService(rest, stdout, stderr)
 	case "uninstall-service":
-		return printResult(stdout, service.Uninstall(manage.InstallDir()))
+		dir, bad := writableDir()
+		if bad != nil {
+			return printResult(stdout, *bad)
+		}
+		return printResult(stdout, service.Uninstall(dir))
 	case "retention":
 		return cmdRetention(rest, stdout, stderr)
 	case "history":
@@ -127,7 +132,7 @@ func cmdStream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	c := collect.New()
 	defer c.Close()
-	dir := manage.InstallDir()
+	dir, noDir := installDir()
 	err := stream.Run(c, stdin, stdout, stream.Options{
 		Agent:    agentInfo(),
 		Interval: *interval,
@@ -136,7 +141,12 @@ func cmdStream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Log:      stderr,
 		// A background agent, when one runs, has what happened while the
 		// app was away. Without one this costs one failed local connect.
-		History: func() []byte { return serve.History(dir, 2*time.Second) },
+		History: func() []byte {
+			if noDir != nil {
+				return nil
+			}
+			return serve.History(dir, 2*time.Second)
+		},
 	})
 	if err != nil {
 		// stdout is gone (the session dropped): nothing left to tell anyone.
@@ -233,6 +243,7 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if k == "" {
 		k = firstLine(stdin)
 	}
+	manage.CleanupTemp()
 	r := manage.Install(manage.InstallOptions{Key: k, Label: *label})
 	if r.OK && r.Details["agentCopied"] == "true" {
 		// Installing again (the installer, or Repair) replaced the binary
@@ -283,6 +294,7 @@ func cmdUpgrade(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return printResult(stdout, wire.Result{OK: false, Error: "usage", Message: err.Error()})
 	}
+	manage.CleanupTemp()
 	r := manage.Upgrade(stdin, sha, size)
 	if r.OK {
 		restartBackground(&r, manage.InstallDir())
@@ -314,9 +326,16 @@ func restartBackground(r *wire.Result, dir string) {
 }
 
 // cmdUninstall removes the background service first, while the agent that
-// runs it still exists, then the keys and the agent.
+// runs it still exists, then the keys and the agent. Root on another
+// user's home is refused before anything is touched: removing the service
+// deletes the history too.
 func cmdUninstall(stdout io.Writer) int {
-	bg := service.Uninstall(manage.InstallDir())
+	dir, bad := writableDir()
+	if bad != nil {
+		return printResult(stdout, *bad)
+	}
+	manage.CleanupTemp()
+	bg := service.Uninstall(dir)
 	r := manage.Uninstall()
 	if r.Details == nil {
 		r.Details = map[string]string{}
@@ -342,11 +361,16 @@ func cmdServe(args []string, stderr io.Writer) int {
 	if !signal.Ignored(syscall.SIGHUP) {
 		signals = append(signals, syscall.SIGHUP)
 	}
+	dir, bad := writableDir()
+	if bad != nil {
+		fmt.Fprintf(stderr, "rex-boing-agent: %s\n", bad.Message)
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 	c := collect.New()
 	defer c.Close()
-	err := serve.Run(ctx, c, serve.Options{Agent: agentInfo(), Interval: *interval, Dir: manage.InstallDir(), Log: stderr})
+	err := serve.Run(ctx, c, serve.Options{Agent: agentInfo(), Interval: *interval, Dir: dir, Log: stderr})
 	switch {
 	case errors.Is(err, serve.ErrRunning):
 		fmt.Fprintln(stderr, "rex-boing-agent: already keeping history in the background; nothing to do")
@@ -365,7 +389,10 @@ func cmdInstallService(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return 2
 	}
-	dir := manage.InstallDir()
+	dir, bad := writableDir()
+	if bad != nil {
+		return printResult(stdout, *bad)
+	}
 	path := filepath.Join(dir, manage.ExecutableName())
 	if _, err := os.Stat(path); err != nil {
 		return printResult(stdout, wire.Result{OK: false, Error: "not-installed",
@@ -384,9 +411,15 @@ func cmdRetention(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return 2
 	}
-	dir := manage.InstallDir()
 	set := false
 	fs.Visit(func(f *flag.Flag) { set = set || f.Name == "days" })
+	dir, bad := installDir()
+	if bad == nil && set {
+		dir, bad = writableDir()
+	}
+	if bad != nil {
+		return printResult(stdout, *bad)
+	}
 	if !set {
 		keep := history.KeepDays(serve.LoadSettings(dir).KeepDays)
 		details := map[string]string{"keepDays": strconv.Itoa(keep.Days)}
@@ -413,6 +446,18 @@ func cmdRetention(args []string, stdout, stderr io.Writer) int {
 	if _, err := serve.Retain(dir, keep.Days, 10*time.Second); err == nil {
 		details["running"] = "yes"
 		return printResult(stdout, wire.Result{OK: true, Message: "Keeping " + keep.Text() + " from now on.", Details: details})
+	}
+	// No answer in time is not "not running": a serve answers a retention
+	// only once it has rewritten its history file, which can take a while
+	// for a month of history on a slow disk. It answers a status meanwhile,
+	// and its status says whether it has applied the setting.
+	if st, err := serve.Query(dir, 2*time.Second); err == nil {
+		details["running"] = "yes"
+		if st.KeepDays == keep.Days {
+			return printResult(stdout, wire.Result{OK: true, Message: "Keeping " + keep.Text() + " from now on.", Details: details})
+		}
+		return printResult(stdout, wire.Result{OK: true, Details: details, Message: "The background agent is running but did not " +
+			"take the setting now; it keeps " + keep.Text() + " from its next start."})
 	}
 	details["running"] = "no"
 	return printResult(stdout, wire.Result{OK: true, Details: details,
@@ -474,7 +519,11 @@ func cmdHistory(args []string, now time.Time, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "rex-boing-agent: the start must come before the end")
 		return 2
 	}
-	dir := manage.InstallDir()
+	dir, bad := installDir()
+	if bad != nil {
+		fmt.Fprintf(stderr, "rex-boing-agent: %s\n", bad.Message)
+		return 1
+	}
 	data, err := serve.Export(dir, 10*time.Second)
 	if err != nil {
 		file := filepath.Join(dir, serve.HistoryFile)
@@ -524,7 +573,13 @@ func parseMoment(s string, now time.Time, loc *time.Location) (time.Time, error)
 		n, _ := strconv.ParseFloat(m[1], 64)
 		unit := map[string]time.Duration{"s": time.Second, "m": time.Minute, "min": time.Minute,
 			"h": time.Hour, "d": 24 * time.Hour, "w": 7 * 24 * time.Hour}[m[2]]
-		return now.Add(-time.Duration(n * float64(unit))), nil
+		ago := n * float64(unit)
+		if ago >= math.MaxInt64 {
+			// Past what a duration holds (292 years): converting it would
+			// give a nonsense time rather than an error.
+			return time.Time{}, fmt.Errorf("%q is too long ago", s)
+		}
+		return now.Add(-time.Duration(ago)), nil
 	}
 	if d, err := time.ParseDuration(s); err == nil && d > 0 {
 		return now.Add(-d), nil
@@ -624,9 +679,30 @@ func cmdSSH(original string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return run(args, stdin, stdout, stderr)
 }
 
+// installDir is where the agent keeps its files, or an error result when
+// there is none (no home directory): a relative one would put the endpoint
+// and the history in whatever directory the command was started in.
+func installDir() (string, *wire.Result) {
+	dir := manage.InstallDir()
+	if !filepath.IsAbs(dir) {
+		return "", &wire.Result{OK: false, Error: "no-home",
+			Message: "Cannot find the home directory, so not the agent's install directory either."}
+	}
+	return dir, nil
+}
+
+// writableDir is installDir for a command that writes there. Root on
+// another user's home (a sudo that kept HOME) is refused, before anything
+// is written or removed (manage.RefuseForeignHome).
+func writableDir() (string, *wire.Result) {
+	if r, ok := manage.RefuseForeignHome(); !ok {
+		return "", &r
+	}
+	return installDir()
+}
+
 func printResult(stdout io.Writer, r wire.Result) int {
-	printJSON(stdout, r)
-	if !r.OK {
+	if printJSON(stdout, r) != 0 || !r.OK {
 		return 1
 	}
 	return 0

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -175,5 +176,25 @@ func TestInstallWithoutServiceRestartsNothing(t *testing.T) {
 	}
 	if r := result(t, &out); r.Details["service"] != "" || *restarts != 0 {
 		t.Errorf("no service, yet %+v", r)
+	}
+}
+
+// Without a home directory, the commands that keep files there refuse
+// rather than use whatever directory they were started in.
+func TestNoHomeRefused(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{{"uninstall-service"}, {"install-service"}, {"retention", "--days", "7"}, {"uninstall"}} {
+		var out bytes.Buffer
+		if code := run(args, nil, &out, io.Discard); code != 1 || !strings.Contains(out.String(), `"error":"no-home"`) {
+			t.Errorf("%v: %d %s", args, code, out.String())
+		}
+	}
+	var errOut bytes.Buffer
+	if code := run([]string{"serve"}, nil, io.Discard, &errOut); code != 1 {
+		t.Errorf("serve without a home: %d %s", code, errOut.String())
+	}
+	if entries, _ := os.ReadDir("."); len(entries) != 0 {
+		t.Errorf("left files in the working directory: %v", entries)
 	}
 }
