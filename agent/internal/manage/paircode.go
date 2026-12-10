@@ -179,7 +179,7 @@ func sshdPortIn(path, base string, depth int) int {
 		if i := strings.IndexAny(line, " \t="); i >= 0 {
 			key, rest = line[:i], line[i+1:]
 		}
-		args := strings.Fields(strings.TrimLeft(rest, "= \t"))
+		args := sshdArgs(strings.TrimLeft(rest, "= \t"))
 		switch strings.ToLower(key) {
 		case "match":
 			return 0 // Port is not allowed in Match blocks; nothing below counts
@@ -205,6 +205,34 @@ func sshdPortIn(path, base string, depth int) int {
 		}
 	}
 	return 0
+}
+
+// sshdArgs splits a directive's arguments as sshd does: at spaces and
+// tabs, except inside double quotes, which hold a path with spaces in it
+// (Include "/etc/ssh/my configs/*.conf").
+func sshdArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	quoted, inArg := false, false
+	for _, r := range s {
+		switch {
+		case r == '"':
+			quoted, inArg = !quoted, true
+		case (r == ' ' || r == '\t' || r == '\r') && !quoted:
+			if inArg {
+				out = append(out, cur.String())
+				cur.Reset()
+				inArg = false
+			}
+		default:
+			cur.WriteRune(r)
+			inArg = true
+		}
+	}
+	if inArg {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // readHostKeys returns the server's public host keys ("type base64"),

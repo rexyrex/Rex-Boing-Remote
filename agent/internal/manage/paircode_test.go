@@ -104,6 +104,12 @@ func TestSSHDPortAndHostKeys(t *testing.T) {
 			t.Errorf("%s: port %d, want 2201", name, p)
 		}
 	}
+	// A quoted path may hold spaces.
+	write("conf d/40-q.conf", "Port 2202\n")
+	write("quoted", "Include \""+filepath.Join(dir, "conf d")+"/*.conf\"\nPort 22\n")
+	if p := sshdPort(filepath.Join(dir, "quoted")); p != 2202 {
+		t.Errorf("quoted include: port %d, want 2202", p)
+	}
 	write("tabmatch", "Match\tUser git\n  Port 9999\n")
 	if p := sshdPort(filepath.Join(dir, "tabmatch")); p != 22 {
 		t.Errorf("port inside a tab-separated Match %d", p)
