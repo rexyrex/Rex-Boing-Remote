@@ -114,9 +114,13 @@ struct HistorySeriesSet: Equatable {
     var points: [HistoryPoint]
     var start: Date
     var end: Date
-    /// Seconds between points; a longer gap is drawn as a gap.
+    /// Seconds between points; a longer gap is drawn as a gap. For samples,
+    /// the least such gap: see `limit(before:)`.
     var gap: TimeInterval
     var range: HistoryCard.HistoryRange
+    /// Whether the points are samples, at whatever pace the agent was asked
+    /// for, rather than one tier's means a fixed step apart.
+    private var paced: Bool
 
     init(rings: HistoryRings, range: HistoryCard.HistoryRange, now: Date) {
         let tier: HistoryTier
@@ -131,7 +135,8 @@ struct HistorySeriesSet: Equatable {
         self.start = start
         end = now
         self.range = range
-        gap = tier.step > 0 ? tier.step * 2.5 : max(10, rings.interval * 4)
+        paced = tier.step == 0
+        gap = tier.step > 0 ? tier.step * 2.5 : 10
     }
 
     /// Only a new point, or another period, is worth redrawing for.
@@ -146,12 +151,29 @@ struct HistorySeriesSet: Equatable {
     /// server was off.
     var segments: [Int] {
         var segment = 0
-        var previous: Int64?
-        return points.map { point in
-            if let previous, Double(point.t - previous) / 1000 > gap { segment += 1 }
-            previous = point.t
+        return points.indices.map { index in
+            if index > 0, step(to: index) > limit(before: index) { segment += 1 }
             return segment
         }
+    }
+
+    /// Seconds from the point before `index` to it.
+    private func step(to index: Int) -> Double {
+        Double(points[index].t - points[index - 1].t) / 1000
+    }
+
+    /// The longest step to the point at `index` still drawn as one line.
+    /// Samples come every second while a dashboard is open, but up to ten
+    /// seconds apart from before it opened, and the interval the agent is
+    /// asked for now says nothing about those. So it goes by the pace
+    /// around the step: the shorter of the steps either side, which across
+    /// a gap are the steps that were not one.
+    private func limit(before index: Int) -> Double {
+        guard paced else { return gap }
+        var pace = Double.infinity
+        if index >= 2 { pace = step(to: index - 1) }
+        if index + 1 < points.count { pace = min(pace, step(to: index + 1)) }
+        return pace.isFinite ? max(gap, pace * 4) : gap
     }
 
     func nearest(to date: Date) -> HistoryPoint? {
