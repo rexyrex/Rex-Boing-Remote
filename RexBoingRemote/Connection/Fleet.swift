@@ -8,9 +8,16 @@ import RexBoingKit
 @MainActor
 final class Fleet: ObservableObject {
     @Published private(set) var connections: [Server.ID: ServerConnection] = [:]
-    /// Bumped whenever any connection's state or sample changes, so views of
-    /// the whole fleet can observe one object.
+    /// Bumped when any connection's state or sample changes, so views of the
+    /// whole fleet can observe one object: at most every `revisionGap`
+    /// seconds, however many servers send samples meanwhile. A view that
+    /// shows one server's live figures observes its connection instead.
     @Published private(set) var revision = 0
+    /// What a fleet-wide figure (how many are live, the busiest CPU) may
+    /// lag behind: half a second, against every sample of every server.
+    static let revisionGap: TimeInterval = 0.5
+    private var revisionPending = false
+    private var lastRevision: TimeInterval = 0
 
     let store: ServerStore
     private let settings: AppSettings
@@ -61,7 +68,7 @@ final class Fleet: ObservableObject {
 
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                let now = Date()
+                let now = ServerConnection.uptime
                 self?.connections.values.forEach { $0.watchdog(now: now) }
             }
         }
@@ -115,11 +122,7 @@ final class Fleet: ObservableObject {
                 connection.vitalsInterval = settings.vitalsInterval
                 connections[server.id] = connection
                 connectionObservers[server.id] = connection.objectWillChange
-                    .sink { [weak self] _ in
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated { self?.revision &+= 1 }
-                        }
-                    }
+                    .sink { [weak self] _ in self?.connectionChanged() }
                 agentObservers[server.id] = connection.$hello
                     .compactMap { $0?.agent }
                     .receive(on: DispatchQueue.main)
@@ -130,6 +133,23 @@ final class Fleet: ObservableObject {
             }
         }
         revision &+= 1
+    }
+
+    /// A connection is about to change. The bump comes after it has (on a
+    /// later turn of the main queue), and once for all the changes until
+    /// then, no sooner than `revisionGap` after the last.
+    private func connectionChanged() {
+        guard !revisionPending else { return }
+        revisionPending = true
+        let wait = max(0, lastRevision + Self.revisionGap - ServerConnection.uptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.revisionPending = false
+                self.lastRevision = ServerConnection.uptime
+                self.revision &+= 1
+            }
+        }
     }
 
     /// Fills in the architecture of a server saved without one (added by
@@ -178,7 +198,7 @@ final class Fleet: ObservableObject {
             let timer = Timer(timeInterval: 2, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !self.asleep else { return }
-                    let now = Date()
+                    let now = ServerConnection.uptime
                     self.connections.values.forEach { $0.networkChanged(now: now) }
                 }
             }

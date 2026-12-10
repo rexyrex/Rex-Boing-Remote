@@ -57,7 +57,7 @@ struct ConnectionCheck {
             while Date() < deadline && !done(connection, states) {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
                 if Date().timeIntervalSince(lastWatchdog) >= 1 {
-                    connection.watchdog(now: Date())
+                    connection.watchdog()
                     lastWatchdog = Date()
                 }
             }
@@ -117,6 +117,18 @@ struct ConnectionCheck {
         check(pinnedLines == ["rbr-old \(hostKey)", "rbr-new \(hostKey)"], "pinning writes only well-formed lines (\(pinnedLines))")
         check((try? forged.pinHostKeys(alias: "*", file: pinned)) == nil, "and never under a pattern")
         try? FileManager.default.removeItem(at: pinned)
+
+        // What a session that never said hello ended on.
+        check(ServerConnection.agentMissing(stderr: "", status: 127)
+              && ServerConnection.agentMissing(stderr: "bash: /home/alex/.local/share/rex-boing-remote/rex-boing-agent: No such file or directory", status: 1)
+              && ServerConnection.agentMissing(stderr: "'.\\AppData\\Local\\RexBoingRemote\\rex-boing-agent.exe' is not recognized as an internal or external command,", status: 1),
+              "a missing agent is recognised")
+        check(!ServerConnection.agentMissing(stderr: "/home/rex/.zshenv:3: no such file or directory: /opt/tool/env.sh\nrex-boing-agent: panic: runtime error", status: 2),
+              "a shell startup file's missing file isn't a missing agent")
+        check(ServerConnection.restarted(from: 1_792_000_000_000, to: 1_792_000_300_000)
+              && !ServerConnection.restarted(from: 1_792_000_000_000, to: 1_792_000_000_900)
+              && !ServerConnection.restarted(from: nil, to: 1_792_000_000_000),
+              "a new boot time is a restart; a moment's difference, or none known, is not")
 
         // Every command line puts "--" right before the destination, so a
         // destination is never read as an option.
@@ -403,7 +415,7 @@ struct ConnectionCheck {
         }
         // Not even a burst of network changes tries it again: that is for
         // wake and Retry Now.
-        for _ in 0..<10 { connection.networkChanged(now: Date()) }
+        for _ in 0..<10 { connection.networkChanged() }
         RunLoop.main.run(until: Date().addingTimeInterval(2))
         check(attempts("refused") == 1, "network changes leave a refused key alone (\(attempts("refused")) attempts)")
         connection.stop()
@@ -414,11 +426,11 @@ struct ConnectionCheck {
             if case .waiting = state { return true } else { return false }
         }
         (connection, states) = run("down-then-up", seconds: 5) { _, seen in seen.contains("waiting") }
-        connection.networkChanged(now: Date())
+        connection.networkChanged()
         let retriedAtOnce = connection.state == .connecting
         let failedAgain = Date().addingTimeInterval(5)
         while Date() < failedAgain && !isWaiting(connection.state) { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-        for _ in 0..<5 { connection.networkChanged(now: Date()) }
+        for _ in 0..<5 { connection.networkChanged() }
         check(retriedAtOnce && isWaiting(connection.state),
               "a burst of network changes retries a waiting server once (\(retriedAtOnce), then \(connection.state))")
         connection.stop()

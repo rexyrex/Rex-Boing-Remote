@@ -102,6 +102,9 @@ final class ServerConnection: ObservableObject, Identifiable {
     @Published private(set) var background: Background = .unknown
     /// When the last history message arrived.
     private(set) var historyReceivedAt: Date?
+    /// When the app last asked for one (`refreshHistory`), on the
+    /// monotonic clock: asking again waits a while, answered or not.
+    private var historyRequested: TimeInterval?
     /// The last sample as the agent sent it, and the last one with full
     /// detail and when it arrived. `snapshot` fills what a server doesn't
     /// report with zeros, as the cards want; the AI agents' tools read these
@@ -127,7 +130,10 @@ final class ServerConnection: ObservableObject, Identifiable {
     }
     @Published private(set) var hello: WireHello?
     @Published private(set) var notices: [String: String] = [:]
-    @Published private(set) var lastSampleAt: Date?
+    /// When the last sample arrived, by this Mac's clock, for "updated 3 s
+    /// ago". Not published of its own: it is set just before `snapshot`,
+    /// which is, so a sample is one change rather than two.
+    private(set) var lastSampleAt: Date?
     /// When the current problem began, for "offline for 3 minutes".
     @Published private(set) var downSince: Date?
     /// Why the last attempt failed, until the server is live again: what a
@@ -168,7 +174,13 @@ final class ServerConnection: ObservableObject, Identifiable {
     private var attempt = 0
     private var addressIndex = 0
     private var retryTimer: Timer?
-    private var startedAt: Date?
+    /// The times below only measure how long something has taken, so they
+    /// are on the monotonic clock (`Self.uptime`): a wall clock set forward
+    /// would end every live stream at once, and one set back would blind
+    /// the watchdog until it caught up.
+    private var startedAt: TimeInterval?
+    /// When the last sample arrived, on the monotonic clock.
+    private var lastSampleUptime: TimeInterval?
     private var sawHello = false
     private var sawHistory = false
     private var sawSample = false
@@ -178,12 +190,19 @@ final class ServerConnection: ObservableObject, Identifiable {
     /// was stopped or replaced meanwhile never launches or changes state.
     private var generation = 0
     /// When the current session's first sample arrived.
-    private var liveSince: Date?
+    private var liveSince: TimeInterval?
     /// The host name and port `ssh -G` resolved the destination to, so an
     /// alias from ~/.ssh/config gets the Local Network diagnosis too.
     private var resolved: (host: String, port: Int?)?
     /// When a network change last brought a retry forward.
-    private var lastNetworkRetry: Date?
+    private var lastNetworkRetry: TimeInterval?
+    /// Set when a session's hello shows the server restarted since the last
+    /// one: its first sample then carries nothing over from before.
+    private var rebooted = false
+
+    /// Seconds since the Mac started, not counting sleep, which no setting
+    /// of the clock moves.
+    nonisolated static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     init(server: Server) {
         self.id = server.id
@@ -215,7 +234,7 @@ final class ServerConnection: ObservableObject, Identifiable {
         generation &+= 1
         let generation = self.generation
         state = .connecting
-        startedAt = Date()
+        startedAt = Self.uptime
         let target = SSH.Target.forServer(server, address: currentAddress)
         let server = self.server
         Task { [weak self] in
@@ -301,10 +320,11 @@ final class ServerConnection: ObservableObject, Identifiable {
     /// Called every couple of seconds by the fleet. A stream that has gone
     /// quiet is a dead stream — the link died somewhere ssh's keepalive has
     /// not noticed yet — so it is ended and retried rather than trusted.
-    func watchdog(now: Date) {
+    /// `now` is on the monotonic clock (`uptime`).
+    func watchdog(now: TimeInterval = ServerConnection.uptime) {
         switch state {
         case .connecting:
-            guard let startedAt, now.timeIntervalSince(startedAt) > 40 else { return }
+            guard let startedAt, now - startedAt > 40 else { return }
             if let session {
                 connectionLog.notice("\(self.server.name, privacy: .public): no hello in 40 s, ending the attempt")
                 session.kill()
@@ -315,9 +335,9 @@ final class ServerConnection: ObservableObject, Identifiable {
         case .live:
             let interval = demand == .full ? 1 : vitalsInterval
             let silence = max(12, interval * 4 + 4)
-            guard let last = lastSampleAt, now.timeIntervalSince(last) > silence else { return }
+            guard let last = lastSampleUptime, now - last > silence else { return }
             if let session {
-                connectionLog.notice("\(self.server.name, privacy: .public): silent for \(Int(now.timeIntervalSince(last))) s, ending the session")
+                connectionLog.notice("\(self.server.name, privacy: .public): silent for \(Int(now - last)) s, ending the session")
                 session.kill()
             } else {
                 // Live with nothing behind it can only be a bug, but the
@@ -336,16 +356,16 @@ final class ServerConnection: ObservableObject, Identifiable {
     /// seconds: interfaces come and go in bursts (a VPN reconnecting,
     /// Tailscale re-routing). Problems that need the user are left to wake
     /// and Retry Now, so interface churn never fills a server's auth log
-    /// with refused logins.
-    func networkChanged(now: Date) {
+    /// with refused logins. `now` is on the monotonic clock (`uptime`).
+    func networkChanged(now: TimeInterval = ServerConnection.uptime) {
         switch state {
         case .live:
             let interval = demand == .full ? 1 : vitalsInterval
-            if let last = lastSampleAt, now.timeIntervalSince(last) > max(4, interval * 2) {
+            if let last = lastSampleUptime, now - last > max(4, interval * 2) {
                 session?.kill()
             }
         case .waiting:
-            if let last = lastNetworkRetry, now.timeIntervalSince(last) < 30 { return }
+            if let last = lastNetworkRetry, now - last < 30 { return }
             lastNetworkRetry = now
             retryNow()
         case .idle:
@@ -386,6 +406,16 @@ final class ServerConnection: ObservableObject, Identifiable {
         case .hello(let hello):
             sawHello = true
             connectionLog.info("\(self.server.name, privacy: .public): hello from agent \(hello.agent?.version ?? "?", privacy: .public)")
+            if Self.restarted(from: self.hello?.host?.bootTime, to: hello.host?.bootTime) {
+                // What the last full samples brought (processes, sensors,
+                // filesystems, uptime) describes the machine before it
+                // restarted: none of it is carried into this session.
+                rebooted = true
+                lastFullSample = nil
+                lastFullSampleAt = nil
+                lastProcessTableAt = nil
+                detailTimes = [:]
+            }
             self.hello = hello
             // Agents send their notices again in every session, so one
             // whose cause was fixed meanwhile goes away.
@@ -407,7 +437,8 @@ final class ServerConnection: ObservableObject, Identifiable {
                 // first sample, so by now there either was one or not.
                 if !sawHistory { background = .absent }
             }
-            let previous = snapshot
+            let previous = rebooted ? nil : snapshot
+            rebooted = false
             let next = Snapshot(sample: sample, host: hello?.host, previous: previous)
             if sample.resync != true {
                 history.record(next)
@@ -417,18 +448,20 @@ final class ServerConnection: ObservableObject, Identifiable {
             if sample.processes != nil { processHistory.record(next) }
             lastSample = sample
             if sample.detail == "full" { keepDetail(sample) }
-            snapshot = next
+            let now = Self.uptime
             lastSampleAt = Date()
+            lastSampleUptime = now
+            snapshot = next
             if state != .live {
                 state = .live
                 downSince = nil
                 lastFailure = nil
-                liveSince = Date()
+                liveSince = now
             }
             // The backoff starts over once a session has stayed up a while,
             // not at its first sample: an agent that dies right after one
             // would otherwise be restarted every second, forever.
-            if let liveSince, Date().timeIntervalSince(liveSince) >= 30 { attempt = 0 }
+            if let liveSince, now - liveSince >= 30 { attempt = 0 }
         case .notice(let code, let message):
             notices[code] = message
         case .other:
@@ -514,13 +547,18 @@ final class ServerConnection: ObservableObject, Identifiable {
     }
 
     /// Asks the background agent for what it kept since the last history
-    /// message, for an open dashboard. Only sent to agents that sent one:
-    /// older agents read any unknown "want" as vitals.
-    func refreshHistory(olderThan age: TimeInterval = 60) {
-        guard let session, sawHistory, case .running = background else { return }
-        if let received = historyReceivedAt, Date().timeIntervalSince(received) < age { return }
-        historyReceivedAt = Date()
+    /// message, for an open dashboard or an AI agent's question. Only sent
+    /// to agents that sent one: older agents read any unknown "want" as
+    /// vitals. Not again within `age` of the last ask, answered or not.
+    /// Returns whether it asked.
+    @discardableResult
+    func refreshHistory(olderThan age: TimeInterval = 60) -> Bool {
+        guard let session, sawHistory, case .running = background else { return false }
+        let now = Self.uptime
+        if let asked = historyRequested, now - asked < age { return false }
+        historyRequested = now
         session.send(["want": "history"])
+        return true
     }
 
     private func sendDemand() {
@@ -557,9 +595,7 @@ final class ServerConnection: ObservableObject, Identifiable {
             scheduleSlowRetry()
             return
         }
-        if status == 127 || text.contains("no such file or directory")
-            || text.contains("is not recognized as an internal or external command")
-            || text.contains("command not found") {
+        if Self.agentMissing(stderr: stderr, status: status) {
             state = .attention(.agentMissing)
             scheduleSlowRetry()
             return
@@ -639,6 +675,29 @@ final class ServerConnection: ObservableObject, Identifiable {
     private func advanceAddress() {
         guard server.addresses.count > 1 else { return }
         addressIndex = (addressIndex + 1) % server.addresses.count
+    }
+
+    /// Whether a session that never said hello ended because the agent's
+    /// file isn't there: the shell's "not found", or a complaint that names
+    /// the agent. A shell startup file's own "No such file or directory",
+    /// printed on every login, is not that, whatever else went wrong.
+    static func agentMissing(stderr: String, status: Int32) -> Bool {
+        if status == 127 { return true }
+        return stderr.lowercased().split(separator: "\n").contains { line in
+            line.contains("rex-boing-agent")
+                && (line.contains("no such file or directory") || line.contains("command not found")
+                    // cmd's "is not recognized as an internal or external
+                    // command", PowerShell's "as the name of a cmdlet".
+                    || line.contains("is not recognized as"))
+        }
+    }
+
+    /// Whether two hellos' boot times are different starts of the machine.
+    /// Agents that work the boot time out from the uptime can differ by a
+    /// moment between sessions; a restart moves it by far more.
+    static func restarted(from old: Int64?, to new: Int64?) -> Bool {
+        guard let old, let new, old > 0, new > 0 else { return false }
+        return abs(new - old) > 60_000
     }
 
     // MARK: - Messages
