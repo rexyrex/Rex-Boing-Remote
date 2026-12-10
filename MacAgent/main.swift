@@ -256,7 +256,12 @@ enum Stream {
                 let interval = object["interval"] as? Double ?? (object["interval"] as? Int).map(Double.init)
                 queue.async {
                     switch want {
-                    case "full": state.detail = .full
+                    case "full":
+                        // The sensor list goes with the first full sample,
+                        // as it does at the start of a session: the app's
+                        // is as old as the last time it showed full detail.
+                        if state.detail != .full { state.fullSamples = 0 }
+                        state.detail = .full
                     case "vitals": state.detail = .vitals
                     case "history": sendHistory()
                     default: break
