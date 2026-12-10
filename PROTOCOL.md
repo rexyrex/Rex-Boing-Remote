@@ -254,8 +254,12 @@ running containers).
 `rows` holds every process that placed in any ranking, once. `rank` lists pids
 best first, at most 20 per metric (`cpu`, `memory`, `gpu`, `energy`, `disk`).
 `cpu` is percent of one core, `memory` is resident bytes, `gpu` is percent,
-disk rates are bytes/s, `start` is microseconds since the epoch. Agents strip
-secrets (tokens, passwords, keys) from `cmd` before sending it.
+disk rates are bytes/s, `start` is microseconds since the epoch. `interval`
+is the seconds the rates were measured over. A table read with nothing to
+measure against yet (the first scan, or the first after a sleep or a clock
+step) has no rates worth keeping; the Linux and Windows agents send it with
+`interval` 0. Agents strip secrets (tokens, passwords, keys) from `cmd`
+before sending it.
 
 #### sleep (macOS)
 

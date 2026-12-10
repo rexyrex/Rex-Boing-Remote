@@ -85,8 +85,12 @@ left out instead of guessed. No page file reports a zero swap.
   one NVIDIA GPU on each side, else appended. Order: largest dedicated
   memory first.
 * The GPU counters are a separate PDH query collected at most every
-  max(1 s, 20 × the last collection's duration, ≤ 10 s), because GPU Engine
-  can have thousands of instances.
+  max(0.9 s, 20 × the last collection's duration, ≤ 10 s), because GPU Engine
+  can have thousands of instances. (0.9 s rather than 1 s, so a one-second
+  stream whose ticks land a millisecond early doesn't skip every other one.)
+* When the counters name an adapter LUID that DXGI didn't list (a driver
+  reset gives the adapter a new one), the adapters are listed again, at most
+  once a minute.
 
 ### network
 PDH `\Network Interface(*)\Bytes Received/sec` / `Bytes Sent/sec`. Instance
@@ -94,10 +98,15 @@ names are adapter descriptions with `( ) # / \` replaced by `[ ] _ _ _`,
 which is how they are matched to `GetAdaptersAddresses` (friendly name,
 up/down, link speed, type). Skipped: isatap, Teredo, loopback, Hyper-V
 virtual adapters, vEthernet, WAN Miniport, pseudo-interfaces, 6to4,
-IP-HTTPS, kernel debug, and adapters of type loopback/tunnel. Totals are
-integrated rate × interval. `primaryInterface`/`localAddress`: the up
-adapter with a default gateway and the lowest IPv4 metric, else the first
-up adapter with IPv4. Adapters are re-read every 30 s.
+IP-HTTPS, kernel debug, and adapters of type loopback/tunnel. VPN and
+virtual machine adapters (type 53, or Ethernet-typed ones named like TAP,
+Wintun, WireGuard, Tailscale, OpenVPN, ZeroTier, VMware or VirtualBox
+host-only) are listed but left out of the totals, as Linux does tunnels:
+their traffic also crosses the physical adapter. Totals are integrated
+rate × interval. `primaryInterface`/`localAddress`: the up adapter with a
+default gateway and the lowest IPv4 metric, else the first up adapter with
+IPv4; a VPN or virtual adapter only when nothing else qualifies. Adapters
+are re-read every 30 s.
 
 ### disk
 PDH `\PhysicalDisk(_Total)\Disk Read Bytes/sec` and `Disk Write Bytes/sec`.
@@ -105,8 +114,9 @@ Volumes (full only): `GetLogicalDriveStringsW`, `GetDriveTypeW` (fixed and
 remote only), `GetDiskFreeSpaceExW` (available = free to this user),
 `GetVolumeInformationW` (fs; network drives get "(network)"), system drive
 first, name `C:`. Refreshed in the background at most every 15 s because a
-dead network drive can block for many seconds; the first full sample
-waits at most 250 ms for it.
+dead network drive can block for many seconds; local drives are published
+before network drives are asked, so one unreachable mapped drive can't hold
+up `C:`. The first full sample waits at most 250 ms for them.
 
 ### battery
 `GetSystemPowerStatus`: present unless BatteryFlag has bit 128 (no
@@ -160,7 +170,7 @@ registry `ProductName` (build ≥ 22000 and "Windows 10" → "Windows 11"),
 x GHz"/"N-Core Processor" removed; model/vendor from
 `HARDWARE\DESCRIPTION\System\BIOS` (SystemProductName/SystemManufacturer,
 then BaseBoard*, OEM placeholders skipped); virtualization from those
-(hyperv, vmware, virtualbox, parallels, amazon, google, xen, kvm, bochs,
+(hyperv, vmware, virtualbox, parallels, aws, gcp, xen, kvm, bochs,
 else none); bootTime = now − GetTickCount64.
 
 ### Robustness
