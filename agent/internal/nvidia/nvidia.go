@@ -220,7 +220,11 @@ func (r *Reader) refresh(seq uint64, fields string) {
 		// counting this as a failure.
 		r.fields = baseQuery
 		r.last, r.retryAt = nil, time.Time{}
-		r.lastRun = time.Time{}
+		if seq == r.seq {
+			// Nothing newer is running: the next call asks again at once.
+			// (lastRun also times the newest run, so it stays while one is.)
+			r.lastRun = time.Time{}
+		}
 		return
 	}
 	var gpus []wire.GPU
