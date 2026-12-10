@@ -49,6 +49,13 @@ func PairCode() (string, error) { return pairCode() }
 // InstallDir is where the agent lives on this OS.
 func InstallDir() string { return installDir() }
 
+// RefuseForeignHome is the error result for running as root on another
+// user's home (a sudo that kept HOME), or ok. Whatever a command wrote
+// there would be root's: files the user could not change, keys sshd could
+// not read as them, a socket directory their own serve would refuse. Only
+// Unix has the problem; elsewhere it is always ok.
+func RefuseForeignHome() (wire.Result, bool) { return refuseForeignHome() }
+
 // ExecutableName is the agent's file name on this OS.
 func ExecutableName() string { return executableName() }
 

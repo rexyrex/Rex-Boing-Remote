@@ -264,15 +264,7 @@ func winWriteKeyFile(path, line, blob string, adminFile bool) (created, replaced
 	text, _ := winDecodeKeyFile(data)
 	out, replaced := winUpsertKey(text, line, blob)
 	if exists {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-		if err != nil {
-			return false, false, err
-		}
-		if _, err := f.Write([]byte(out)); err != nil {
-			f.Close()
-			return false, false, err
-		}
-		return false, replaced, f.Close()
+		return false, replaced, winRewriteKeyFile(path, out)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, false, err
@@ -285,15 +277,44 @@ func winWriteKeyFile(path, line, blob string, adminFile bool) (created, replaced
 		f.Close()
 		return true, false, err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return true, false, err
+	}
 	if err := f.Close(); err != nil {
 		return true, false, err
 	}
 	if adminFile {
 		if err := winRestrictAdminKeyFile(path); err != nil {
-			return true, false, err
+			// It has the folder's inherited ACL, which sshd refuses for
+			// this file and which may let others change it: it must not
+			// stay. It did not exist before, so removing it loses nothing.
+			os.Remove(path)
+			return false, false, err
 		}
 	}
 	return true, false, nil
+}
+
+// winRewriteKeyFile replaces an existing key file's contents in place,
+// which keeps its owner and ACL (a temporary file renamed over it would
+// get the folder's inherited ones instead), and flushes them to disk at
+// once, so the moment the file is short or empty is as brief as it can
+// be: every key login of the account depends on it.
+func winRewriteKeyFile(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte(content)); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func winIsAccessDenied(err error) bool {
@@ -389,15 +410,10 @@ func winRemoveKeysFrom(path string) (int, error) {
 	if removed == 0 {
 		return 0, nil
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
+	if err := winRewriteKeyFile(path, out); err != nil {
 		return 0, err
 	}
-	if _, err := f.Write([]byte(out)); err != nil {
-		f.Close()
-		return 0, err
-	}
-	return removed, f.Close()
+	return removed, nil
 }
 
 // winDeleteAtReboot asks Windows to delete path at the next restart. Only
@@ -409,6 +425,8 @@ func winDeleteAtReboot(path string) bool {
 	}
 	return windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT) == nil
 }
+
+func refuseForeignHome() (wire.Result, bool) { return wire.Result{}, true }
 
 func winInside(path, dir string) bool {
 	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
@@ -428,7 +446,7 @@ func winRemoveInstallDir() (string, error) {
 	if err == nil && winInside(self, dir) {
 		moved := filepath.Join(os.TempDir(), fmt.Sprintf("rex-boing-agent-%d.old.exe", os.Getpid()))
 		if err := os.Rename(self, moved); err == nil {
-			when := "the next time the agent runs"
+			when := "the next time the agent is installed"
 			if winDeleteAtReboot(moved) {
 				when = "when Windows restarts"
 			}
@@ -572,27 +590,27 @@ func upgrade(r io.Reader, sha256Hex string, size int64) wire.Result {
 	}}
 }
 
-// CleanupOld deletes executables left behind by earlier upgrades and
-// uninstalls, and the temporary files of runs that were killed. The agent
-// calls it at the start of every run; files still in use by an older,
-// still-running session are skipped and retried next time.
-func CleanupOld() {
-	clean := func(dir string, match func(name string) bool) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if !e.IsDir() && match(strings.ToLower(e.Name())) {
-				os.Remove(filepath.Join(dir, e.Name()))
-			}
+// winRemoveMatching deletes the files in dir whose names (lower-cased)
+// match. Files still in use by an older, still-running session are
+// skipped and retried next time.
+func winRemoveMatching(dir string, match func(name string) bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && match(strings.ToLower(e.Name())) {
+			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
-	clean(installDir(), func(n string) bool {
+}
+
+// CleanupOld deletes executables left behind by earlier upgrades, and the
+// temporary files of runs that were killed. The agent calls it at the
+// start of every run.
+func CleanupOld() {
+	winRemoveMatching(installDir(), func(n string) bool {
 		return strings.HasPrefix(n, "rex-boing-agent") && strings.HasSuffix(n, ".old.exe")
-	})
-	clean(os.TempDir(), func(n string) bool {
-		return strings.HasPrefix(n, "rex-boing-agent-") && strings.HasSuffix(n, ".old.exe")
 	})
 	// Older agents wrote rex-boing-agent.new.exe and .install.tmp; these
 	// patterns cover those names too.
@@ -608,6 +626,17 @@ func CleanupOld() {
 // VMware are unreachable from a Mac; they are recognised by name and by
 // having no default gateway, so an external Hyper-V switch (which carries
 // the PC's real LAN address and a gateway) is kept.
+// CleanupTemp deletes the agents that uninstall moved to %TEMP% (a running
+// .exe can be moved but not deleted). %TEMP% can hold tens of thousands of
+// files, too many to list on every run, so only install, upgrade and
+// uninstall call it: an agent removed by uninstall only runs again, if
+// ever, through install.
+func CleanupTemp() {
+	winRemoveMatching(os.TempDir(), func(n string) bool {
+		return strings.HasPrefix(n, "rex-boing-agent-") && strings.HasSuffix(n, ".old.exe")
+	})
+}
+
 func winPairAddresses() []net.IP {
 	const flags = windows.GAA_FLAG_INCLUDE_GATEWAYS | windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER
 	size := uint32(15000)

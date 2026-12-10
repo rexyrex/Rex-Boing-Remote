@@ -312,6 +312,8 @@ func unixForeignHome(home string, euid int) (owner int, foreign bool) {
 	return int(st.Uid), true
 }
 
+func refuseForeignHome() (wire.Result, bool) { return unixRefuseForeignHome() }
+
 // unixRefuseForeignHome is the error result for unixForeignHome, or ok.
 func unixRefuseForeignHome() (wire.Result, bool) {
 	home, err := os.UserHomeDir()
@@ -376,10 +378,14 @@ func install(o InstallOptions) wire.Result {
 	if dir == "" {
 		return unixFail("no-home", "Cannot find the home directory.")
 	}
+	agentPath := filepath.Join(dir, executableName())
+	if strings.ContainsAny(agentPath, "\r\n\x00") {
+		// It goes into one authorized_keys line.
+		return unixFail("bad-path", "The agent's path %q contains a line break.", agentPath)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return unixFail("install-failed", "Cannot create %s: %v", dir, err)
 	}
-	agentPath := filepath.Join(dir, executableName())
 	copied, err := unixCopyExecutable(agentPath)
 	if err != nil {
 		return unixFail("install-failed", "Cannot copy the agent to %s: %v", agentPath, err)
@@ -458,6 +464,9 @@ func upgrade(r io.Reader, sha256Hex string, size int64) wire.Result {
 	if size <= 0 || size > unixMaxUpgrade {
 		return unixFail("usage", "--size must be between 1 and %d bytes.", unixMaxUpgrade)
 	}
+	if r, ok := unixRefuseForeignHome(); !ok {
+		return r
+	}
 	dir := installDir()
 	if dir == "" {
 		return unixFail("no-home", "Cannot find the home directory.")
@@ -507,9 +516,15 @@ func upgrade(r io.Reader, sha256Hex string, size int64) wire.Result {
 		Name     string `json:"name"`
 		Version  string `json:"version"`
 		Protocol int    `json:"protocol"`
+		OS       string `json:"os"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &v); err != nil || v.Name != "rex-boing-agent" || v.Protocol != wire.ProtocolVersion {
 		return unixFail("verify-failed", "The new agent did not report protocol %d.", wire.ProtocolVersion)
+	}
+	// One that runs here but is built for another system (a Linux agent
+	// under a BSD's Linux emulation) would report that system, not this.
+	if v.OS != "" && v.OS != runtime.GOOS {
+		return unixFail("verify-failed", "The new agent is built for %s, not %s.", v.OS, runtime.GOOS)
 	}
 	dest := filepath.Join(dir, executableName())
 	if err := os.Rename(tmp, dest); err != nil {
@@ -539,6 +554,9 @@ func pairCode() (string, error) {
 	name := os.Getenv("USER")
 	if u, err := user.Current(); err == nil && u.Username != "" {
 		name = u.Username
+	}
+	if name == "" {
+		return "", errors.New("cannot tell the user name (USER is not set, and this user has no account entry)")
 	}
 	return encodePairCode(wire.PairCode{
 		V:         1,

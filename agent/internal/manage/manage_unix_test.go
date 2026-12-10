@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +186,16 @@ func TestInstallRejectsBadKeys(t *testing.T) {
 			t.Errorf("label %q → %q, want %q", in, got, want)
 		}
 	}
+	// The agent's path goes into one authorized_keys line.
+	broken := filepath.Join(t.TempDir(), "a\nb")
+	os.Mkdir(broken, 0o755)
+	t.Setenv("HOME", broken)
+	if r := Install(InstallOptions{Key: unixTestKey("ssh-ed25519", 7, "")}); r.OK || r.Error != "bad-path" {
+		t.Errorf("a path with a line break: %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(broken, ".ssh")); !os.IsNotExist(err) {
+		t.Errorf("a refused install still created ~/.ssh")
+	}
 	if got := unixKeyLine(`/home/o'neil/"x"/agent`, unixKey{typ: "ssh-ed25519", blob: "AAAA"}, "m"); got != `restrict,command="'/home/o'\''neil/\"x\"/agent' ssh" ssh-ed25519 AAAA rex-boing-remote:m` {
 		t.Errorf("quoting %s", got)
 	}
@@ -239,7 +250,12 @@ func TestCleanupOldRemovesStaleTemporaries(t *testing.T) {
 
 func unixFakeAgent(t *testing.T, protocol string) []byte {
 	t.Helper()
-	return []byte("#!/bin/sh\necho '{\"name\":\"rex-boing-agent\",\"version\":\"9.9.9\",\"protocol\":" + protocol + ",\"os\":\"linux\",\"arch\":\"amd64\"}'\n")
+	return unixFakeAgentFor(t, protocol, runtime.GOOS)
+}
+
+func unixFakeAgentFor(t *testing.T, protocol, goos string) []byte {
+	t.Helper()
+	return []byte("#!/bin/sh\necho '{\"name\":\"rex-boing-agent\",\"version\":\"9.9.9\",\"protocol\":" + protocol + ",\"os\":\"" + goos + "\",\"arch\":\"amd64\"}'\n")
 }
 
 func TestUpgrade(t *testing.T) {
@@ -273,6 +289,14 @@ func TestUpgrade(t *testing.T) {
 	badSum := sha256.Sum256(bad)
 	if r := Upgrade(bytes.NewReader(bad), hex.EncodeToString(badSum[:]), int64(len(bad))); r.OK || r.Error != "verify-failed" {
 		t.Errorf("protocol 2 agent accepted: %+v", r)
+	}
+	if unixRead(t, agent) != "old" || len(leftovers()) != 0 {
+		t.Errorf("a failed verification touched the agent or left files")
+	}
+	other := unixFakeAgentFor(t, "1", "plan9")
+	otherSum := sha256.Sum256(other)
+	if r := Upgrade(bytes.NewReader(other), hex.EncodeToString(otherSum[:]), int64(len(other))); r.OK || r.Error != "verify-failed" {
+		t.Errorf("an agent for another system accepted: %+v", r)
 	}
 	if unixRead(t, agent) != "old" || len(leftovers()) != 0 {
 		t.Errorf("a failed verification touched the agent or left files")

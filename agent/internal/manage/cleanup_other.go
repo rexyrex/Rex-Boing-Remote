@@ -19,3 +19,7 @@ func CleanupOld() {
 		})
 	}
 }
+
+// CleanupTemp has nothing to do here: only a Windows uninstall leaves the
+// running agent in the temporary directory.
+func CleanupTemp() {}
