@@ -82,6 +82,10 @@ final class AppSettings: ObservableObject {
     }
 
     @Published private(set) var launchAtLogin: Bool
+    /// Why "Open at login" isn't on although it was asked for, in a few
+    /// words for under the switch: macOS waiting for the user's approval in
+    /// Login Items, or its own error. Nil when there is nothing to say.
+    @Published private(set) var launchAtLoginProblem: String?
 
     private enum Keys {
         static let vitalsInterval = "vitalsInterval"
@@ -108,11 +112,16 @@ final class AppSettings: ObservableObject {
         openWindowAtLaunch = defaults.bool(forKey: Keys.openWindowAtLaunch)
         mcpEnabled = defaults.object(forKey: MCPBridge.enabledKey) as? Bool ?? true
         checkForUpdates = defaults.object(forKey: Keys.checkForUpdates) as? Bool ?? true
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        let status = SMAppService.mainApp.status
+        launchAtLogin = status == .enabled
+        launchAtLoginProblem = status == .requiresApproval ? Self.awaitingApproval : nil
     }
+
+    private static let awaitingApproval = "Waiting for your approval in System Settings › General › Login Items."
 
     func setLaunchAtLogin(_ enabled: Bool) {
         guard !Demo.isActive else { return }
+        var failure: String?
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -120,9 +129,19 @@ final class AppSettings: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            // Reported by the status below; the toggle snaps back.
+            failure = error.localizedDescription
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        // The switch follows what macOS reports, so a refusal snaps it back;
+        // the problem says why.
+        let status = SMAppService.mainApp.status
+        launchAtLogin = status == .enabled
+        if enabled, status == .requiresApproval {
+            launchAtLoginProblem = Self.awaitingApproval
+        } else if enabled, status != .enabled {
+            launchAtLoginProblem = failure ?? "macOS didn't add Rex Boing Remote to the login items."
+        } else {
+            launchAtLoginProblem = nil
+        }
     }
 
     /// The first time a server is added, the app starts at login unless the
