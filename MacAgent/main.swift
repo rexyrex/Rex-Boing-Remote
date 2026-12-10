@@ -11,8 +11,16 @@ setvbuf(stdout, nil, _IOFBF, 1 << 16)
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
+/// Writes to standard output or standard error. With SIGPIPE ignored,
+/// FileHandle.write(_:) raises an exception when the reader has gone, as in
+/// `history | head`, and the agent aborts with a crash report; what can't be
+/// written is dropped instead.
+func emit(_ data: Data, to handle: FileHandle = .standardOutput) {
+    try? handle.write(contentsOf: data)
+}
+
 func usage() -> Never {
-    FileHandle.standardError.write(Data("""
+    emit(Data("""
         rex-boing-agent \(agentVersion) — the Rex Boing Remote agent for macOS
 
         Usage:
@@ -28,7 +36,7 @@ func usage() -> Never {
           rex-boing-agent history [--from T] [--to T] [--at T] [--json] [--utc]
                                                   what the machine and its processes did then
 
-        """.utf8))
+        """.utf8), to: .standardError)
     exit(2)
 }
 
@@ -41,7 +49,7 @@ func printJSON<T: Encodable>(_ value: T) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     if let data = try? encoder.encode(value) {
-        FileHandle.standardOutput.write(data + Data([0x0A]))
+        emit(data + Data([0x0A]))
     }
 }
 
@@ -114,9 +122,9 @@ func run(_ args: [String]) -> Never {
         let original = ProcessInfo.processInfo.environment["SSH_ORIGINAL_COMMAND"] ?? ""
         let words = original.split(whereSeparator: \.isWhitespace).map(String.init)
         guard allowedOverSSH(words) else {
-            FileHandle.standardError.write(Data(("This key can only run the Rex Boing Remote agent (allowed: stream, version, doctor, "
+            emit(Data(("This key can only run the Rex Boing Remote agent (allowed: stream, version, doctor, "
                 + "doctor --json, upgrade, uninstall, pair-code, install-service, uninstall-service, retention, "
-                + "retention --days N).\n").utf8))
+                + "retention --days N).\n").utf8), to: .standardError)
             exit(1)
         }
         run(words)

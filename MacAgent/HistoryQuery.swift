@@ -24,7 +24,7 @@ enum HistoryCommand {
             case "--json": json = true
             case "--utc": utc = true
             case "-h", "--help":
-                FileHandle.standardError.write(Data(help.utf8))
+                emit(Data(help.utf8), to: .standardError)
                 return 0
             default: return fail("unknown option \(arg)\n\n" + help, status: 2)
             }
@@ -63,13 +63,13 @@ enum HistoryCommand {
             if let modified = (try? FileManager.default.attributesOfItem(atPath: Background.historyFile))?[.modificationDate] as? Date {
                 when = " at " + format(modified, "EEE MMM d HH:mm", zone)
             }
-            FileHandle.standardError.write(Data("rex-boing-agent: the background agent is not running; this is what it last saved\(when).\n".utf8))
+            emit(Data("rex-boing-agent: the background agent is not running; this is what it last saved\(when).\n".utf8), to: .standardError)
             data = saved
         }
         guard let data, let range = HistoryRange(data, from: ms(start), to: ms(end)) else {
             return fail("the history cannot be read", status: 1)
         }
-        FileHandle.standardOutput.write(json ? range.json() + [0x0A] : Data(range.text(zone: zone).utf8))
+        emit(json ? range.json() + [0x0A] : Data(range.text(zone: zone).utf8))
         return 0
     }
 
@@ -87,7 +87,7 @@ enum HistoryCommand {
         """
 
     static func fail(_ message: String, status: Int32) -> Int32 {
-        FileHandle.standardError.write(Data("rex-boing-agent: \(message)\n".utf8))
+        emit(Data("rex-boing-agent: \(message)\n".utf8), to: .standardError)
         return status
     }
 

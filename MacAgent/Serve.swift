@@ -279,7 +279,7 @@ final class BackgroundServer: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(5)
         while flock(lock, LOCK_EX | LOCK_NB) != 0 {
             guard Date() < deadline else {
-                FileHandle.standardError.write(Data("rex-boing-agent: already keeping history in the background; nothing to do\n".utf8))
+                emit(Data("rex-boing-agent: already keeping history in the background; nothing to do\n".utf8), to: .standardError)
                 exit(0)
             }
             usleep(250_000)
@@ -290,13 +290,13 @@ final class BackgroundServer: @unchecked Sendable {
         server.handleSignals()
         server.queue.async { server.schedule() }
         Thread.detachNewThread { server.acceptLoop() }
-        FileHandle.standardError.write(Data(("rex-boing-agent: keeping \(server.rings.keepDays) days of history, sampling every "
-            + "\(interval) s, on \(Background.socketPath)\n").utf8))
+        emit(Data(("rex-boing-agent: keeping \(server.rings.keepDays) days of history, sampling every "
+            + "\(interval) s, on \(Background.socketPath)\n").utf8), to: .standardError)
         dispatchMain()
     }
 
     static func fail(_ message: String) -> Never {
-        FileHandle.standardError.write(Data("rex-boing-agent: serve: \(message)\n".utf8))
+        emit(Data("rex-boing-agent: serve: \(message)\n".utf8), to: .standardError)
         exit(1)
     }
 
@@ -321,7 +321,7 @@ final class BackgroundServer: @unchecked Sendable {
         if let wire = try? JSONDecoder().decode(WireHistory.self, from: data), wire.type == "history" {
             rings.load(wire)
         } else {
-            FileHandle.standardError.write(Data("rex-boing-agent: ignoring an unreadable \(Background.historyFile)\n".utf8))
+            emit(Data("rex-boing-agent: ignoring an unreadable \(Background.historyFile)\n".utf8), to: .standardError)
         }
     }
 
