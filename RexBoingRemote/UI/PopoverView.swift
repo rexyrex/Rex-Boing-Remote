@@ -3,7 +3,10 @@ import RexBoingKit
 
 /// The popover: the fleet list, or one server's dashboard.
 struct PopoverView: View {
-    @ObservedObject var fleet: Fleet
+    /// Not observed here, or every server's samples would redraw the
+    /// dashboard on screen: rows and dashboards watch their own server, and
+    /// the header's count the fleet.
+    var fleet: Fleet
     @ObservedObject var store: ServerStore
     @ObservedObject var settings: AppSettings
     @ObservedObject var navigation: Navigation
@@ -57,9 +60,7 @@ struct PopoverView: View {
             RemoteCharacter(character: settings.fleetCharacter, isLive: true)
             VStack(alignment: .leading, spacing: 1) {
                 RemoteWordmark()
-                Text(summary)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                PopoverSummary(fleet: fleet, total: store.servers.count)
             }
             Spacer(minLength: 4)
             HStack(spacing: 2) {
@@ -91,8 +92,20 @@ struct PopoverView: View {
         .background(HeaderWash())
     }
 
+}
+
+/// "3 of 4 servers live", under the name.
+private struct PopoverSummary: View {
+    @ObservedObject var fleet: Fleet
+    var total: Int
+
+    var body: some View {
+        Text(summary)
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+    }
+
     private var summary: String {
-        let total = store.servers.count
         guard total > 0 else { return "No servers yet" }
         let live = fleet.liveCount
         return live == total ? "\(total) server\(total == 1 ? "" : "s"), all live"

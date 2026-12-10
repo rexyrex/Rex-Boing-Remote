@@ -21,7 +21,11 @@ final class FleetWindowModel: ObservableObject {
 }
 
 struct FleetWindowView: View {
-    @ObservedObject var fleet: Fleet
+    /// Not observed here: the few things in the window that follow every
+    /// server — the overview's count, the toolbar's character — watch it
+    /// themselves, so a sample from one server doesn't redraw another's
+    /// dashboard.
+    var fleet: Fleet
     @ObservedObject var store: ServerStore
     @ObservedObject var settings: AppSettings
     @ObservedObject var model: FleetWindowModel
@@ -61,10 +65,7 @@ struct FleetWindowView: View {
                     HStack {
                         Text("All Servers")
                         Spacer()
-                        Text(liveSummary)
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        LiveCount(fleet: fleet, total: store.servers.count)
                     }
                 } icon: {
                     Image(systemName: "square.grid.2x2")
@@ -100,11 +101,6 @@ struct FleetWindowView: View {
         }
     }
 
-    private var liveSummary: String {
-        let total = store.servers.count
-        return total == 0 ? "" : "\(fleet.liveCount)/\(total)"
-    }
-
     // MARK: Detail
 
     private var detail: some View {
@@ -122,8 +118,6 @@ struct FleetWindowView: View {
                 server: selected.server, connection: selected.connection,
                 settings: settings, openSettings: actions.openSettings)
                 .id(selected.server.id)
-                .navigationTitle(selected.server.name)
-                .navigationSubtitle(selected.connection.hostLine(for: selected.server))
         } else {
             Group {
                 if store.servers.isEmpty {
@@ -136,17 +130,8 @@ struct FleetWindowView: View {
             }
             .background(WindowBackdrop())
             .navigationTitle("Rex Boing Remote")
-            .navigationSubtitle(fleetSubtitle)
+            .modifier(FleetSubtitle(fleet: fleet, total: store.servers.count))
         }
-    }
-
-    private var fleetSubtitle: String {
-        let total = store.servers.count
-        guard total > 0 else { return "No servers yet" }
-        let live = fleet.liveCount
-        return live == total
-            ? "\(total) server\(total == 1 ? "" : "s"), all live"
-            : "\(live) of \(total) servers live"
     }
 
     // MARK: Toolbar
@@ -156,12 +141,16 @@ struct FleetWindowView: View {
         ToolbarItem(placement: .navigation) {
             // The selected server's own character at its own pace, or the
             // fleet's at the busiest server's — what the menu bar shows.
-            RexMascot(
-                visualizer: selectedServer?.server.character ?? settings.fleetCharacter,
-                load: mascotLoad,
-                animated: settings.animate && mascotIsLive,
-                color: mascotIsLive ? Brand.violet : Color.secondary)
-                .padding(.horizontal, 4)
+            Group {
+                if let selected = selectedServer {
+                    ServerMascot(
+                        character: selected.server.character, connection: selected.connection,
+                        settings: settings)
+                } else {
+                    FleetMascot(fleet: fleet, settings: settings)
+                }
+            }
+            .padding(.horizontal, 4)
         }
 
         ToolbarItem(placement: .primaryAction) {
@@ -191,15 +180,67 @@ struct FleetWindowView: View {
             .help("Settings")
         }
     }
+}
 
-    private var mascotIsLive: Bool {
-        if let selected = selectedServer { return selected.connection.state == .live }
-        return fleet.liveCount > 0
+// MARK: - What follows the whole fleet
+
+/// "3/4" beside All Servers.
+private struct LiveCount: View {
+    @ObservedObject var fleet: Fleet
+    var total: Int
+
+    var body: some View {
+        Text(total == 0 ? "" : "\(fleet.liveCount)/\(total)")
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// The overview's subtitle: how many servers are live.
+private struct FleetSubtitle: ViewModifier {
+    @ObservedObject var fleet: Fleet
+    var total: Int
+
+    func body(content: Content) -> some View {
+        content.navigationSubtitle(text)
     }
 
-    private var mascotLoad: Double {
-        if let selected = selectedServer { return selected.connection.snapshot?.cpu.total ?? 0 }
-        return fleet.busiestLoad
+    private var text: String {
+        guard total > 0 else { return "No servers yet" }
+        let live = fleet.liveCount
+        return live == total
+            ? "\(total) server\(total == 1 ? "" : "s"), all live"
+            : "\(live) of \(total) servers live"
+    }
+}
+
+/// The fleet's character in the toolbar, at the busiest live server's pace.
+private struct FleetMascot: View {
+    @ObservedObject var fleet: Fleet
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        let live = fleet.liveCount > 0
+        RexMascot(
+            visualizer: settings.fleetCharacter, load: fleet.busiestLoad,
+            animated: settings.animate && live,
+            color: live ? Brand.violet : Color.secondary)
+    }
+}
+
+/// A server's character in the toolbar, at its own pace.
+private struct ServerMascot: View {
+    var character: Visualizer
+    @ObservedObject var connection: ServerConnection
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        let live = connection.state == .live
+        RexMascot(
+            visualizer: character, load: connection.snapshot?.cpu.total ?? 0,
+            animated: settings.animate && live,
+            color: live ? Brand.violet : Color.secondary)
     }
 }
 
@@ -274,7 +315,9 @@ private struct SidebarServerRow: View {
 /// Every server at once: a tile each, with its vitals and whatever needs
 /// attention. The fleet list of the popover, given a window's room.
 struct FleetBoard: View {
-    @ObservedObject var fleet: Fleet
+    /// Not observed: each tile watches its own server, and the summary the
+    /// fleet.
+    var fleet: Fleet
     @ObservedObject var store: ServerStore
     @ObservedObject var settings: AppSettings
     var open: (Server.ID) -> Void
@@ -285,9 +328,7 @@ struct FleetBoard: View {
                 HStack(alignment: .firstTextBaseline) {
                     RemoteWordmark(size: 22)
                     Spacer()
-                    Text(summary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    FleetBoardSummary(fleet: fleet, total: store.servers.count)
                 }
 
                 LazyVGrid(
@@ -308,9 +349,20 @@ struct FleetBoard: View {
             .padding(18)
         }
     }
+}
+
+/// "All 4 live", over the overview's tiles.
+private struct FleetBoardSummary: View {
+    @ObservedObject var fleet: Fleet
+    var total: Int
+
+    var body: some View {
+        Text(summary)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+    }
 
     private var summary: String {
-        let total = store.servers.count
         let live = fleet.liveCount
         var text = live == total ? "All \(total) live" : "\(live) of \(total) live"
         if total == 1 { text = live == 1 ? "1 server, live" : "1 server, not live" }
@@ -479,6 +531,10 @@ struct ServerBoard: View {
             }
         }
         .background(WindowBackdrop())
+        // Here rather than where the board is placed, so the uptime in the
+        // subtitle follows this server's samples.
+        .navigationTitle(server.name)
+        .navigationSubtitle(connection.hostLine(for: server))
         .onAppear { connection.refreshHistory() }
         .environment(\.dashboardStyle, .window)
         .environment(\.graphSpan, Self.span)
@@ -670,3 +726,4 @@ struct ServerBoard: View {
         .background(.bar)
     }
 }
+

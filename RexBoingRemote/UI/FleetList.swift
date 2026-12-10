@@ -3,7 +3,8 @@ import RexBoingKit
 
 /// One row per server: five vitals and whatever needs attention.
 struct FleetList: View {
-    @ObservedObject var fleet: Fleet
+    /// Only for finding each row's connection, which the row watches.
+    var fleet: Fleet
     @ObservedObject var store: ServerStore
     @ObservedObject var settings: AppSettings
     var open: (Server.ID) -> Void
