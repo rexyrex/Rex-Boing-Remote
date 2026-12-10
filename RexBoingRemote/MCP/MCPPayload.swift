@@ -23,6 +23,19 @@ struct MCPServerView {
     /// The process tables the app took itself, while something watched in
     /// full detail.
     var appTables: [ProcessSample] = []
+    /// When `latest` arrived, by this Mac's clock.
+    var receivedAt: Date?
+
+    /// How far this Mac's clock is ahead of the server's, in seconds (with
+    /// the moment a sample takes to arrive), going by the newest sample.
+    /// Ages are worked out on the server's own clock with it, so a server
+    /// whose clock is off still has a live reading that is a second old,
+    /// not minutes. Times shown stay the server's own, as its history has
+    /// them.
+    var clockOffset: TimeInterval {
+        guard let receivedAt, let t = latest?.t, t > 0 else { return 0 }
+        return receivedAt.timeIntervalSince1970 - Double(t) / 1000
+    }
 }
 
 /// The tools' answers, built from the samples as the agents sent them rather
@@ -83,21 +96,23 @@ enum MCPPayload {
             text = "\(name) is stopped until the user acts: \(issue.title). \(issue.explanation(for: view.server))"
         }
         if let t = view.latest?.t {
-            text += " \(what), from \(MCPTime.format(ms: t)) (\(age(ms: t, now: now)) seconds ago)."
+            text += " \(what), from \(MCPTime.format(ms: t)) (\(age(ms: t, now: now, offset: view.clockOffset)) seconds ago)."
         } else {
             text += " Nothing has been read from it since Rex Boing Remote started."
         }
         return text
     }
 
-    static func age(ms: Int64, now: Date) -> Int {
-        max(0, Int((now.timeIntervalSince1970 - Double(ms) / 1000).rounded()))
+    /// Seconds from a time on the server's clock to `now` on this Mac's,
+    /// `offset` being how far this Mac's clock is ahead (`clockOffset`).
+    static func age(ms: Int64, now: Date, offset: TimeInterval = 0) -> Int {
+        max(0, Int((now.timeIntervalSince1970 - offset - Double(ms) / 1000).rounded()))
     }
 
-    private static func putTime(_ out: inout JSONObject, ms: Int64?, now: Date, key: String = "sampledAt") {
+    private static func putTime(_ out: inout JSONObject, ms: Int64?, now: Date, offset: TimeInterval = 0, key: String = "sampledAt") {
         guard let ms, ms > 0 else { return }
         out.put(key, MCPTime.format(ms: ms))
-        if key == "sampledAt" { out.put("ageSeconds", age(ms: ms, now: now)) }
+        if key == "sampledAt" { out.put("ageSeconds", age(ms: ms, now: now, offset: offset)) }
     }
 
     // MARK: - list_servers
@@ -124,7 +139,7 @@ enum MCPPayload {
         out.put("chip", host?.chipName)
         out.put("agentVersion", view.hello?.agent?.version ?? view.server.agentVersion)
         if let sample = view.latest {
-            out.put("vitals", object: vitals(sample, now: now))
+            out.put("vitals", object: vitals(sample, now: now, offset: view.clockOffset))
         }
         // The system section may come only with some samples; the newest one
         // held is what the dashboard shows.
@@ -137,9 +152,9 @@ enum MCPPayload {
     }
 
     /// The fleet list's figures, and the rest of a vitals sample.
-    static func vitals(_ sample: WireSample, now: Date) -> JSONObject {
+    static func vitals(_ sample: WireSample, now: Date, offset: TimeInterval = 0) -> JSONObject {
         var out = JSONObject()
-        putTime(&out, ms: sample.t, now: now)
+        putTime(&out, ms: sample.t, now: now, offset: offset)
         out.putPercent("cpuPercent", fraction: sample.cpu?.total)
         if let memory = sample.memory {
             if let total = memory.total, total > 0, let used = memory.used {
@@ -217,7 +232,7 @@ enum MCPPayload {
         out.put("server", object: summary(view, now: now))
         let latest = view.latest
         let full = view.latestFull
-        putTime(&out, ms: latest?.t, now: now)
+        putTime(&out, ms: latest?.t, now: now, offset: view.clockOffset)
         out.put("detail", latest?.detail)
         // The lists only full detail has may come with some samples and not
         // others, so each is the newest held and says when it came.
@@ -590,7 +605,7 @@ enum MCPPayload {
             out.put("note", notes.joined(separator: " "))
             return out.value
         }
-        putTime(&out, ms: table.sampledAt, now: now)
+        putTime(&out, ms: table.sampledAt, now: now, offset: view.clockOffset)
         out.put("intervalSeconds", table.interval, decimals: 2)
         out.put("processCount", table.count)
         out.put("gpuAttribution", table.gpuAttribution)
@@ -655,16 +670,26 @@ enum MCPPayload {
         ]
         let fromMS = Int64(from.timeIntervalSince1970 * 1000)
         let toMS = Int64(to.timeIntervalSince1970 * 1000)
-        func inWindow(_ tier: Tier) -> [HistoryPoint] { tier.points.filter { $0.t >= fromMS && $0.t <= toMS } }
-        // The finest record whose span reaches back to the window's start,
-        // or failing that a coarser one that has something in the window.
-        let covering = tiers.firstIndex { now.timeIntervalSince(from) <= $0.span + 60 } ?? tiers.count - 1
-        var chosen = covering
-        var held = inWindow(tiers[covering])
-        if held.isEmpty, let coarser = (covering + 1..<tiers.count).first(where: { !inWindow(tiers[$0]).isEmpty }) {
-            chosen = coarser
-            held = inWindow(tiers[coarser])
+        // A point stands for the step that ends at its time: every point
+        // whose step reaches into the window is in it, as the agent's
+        // history command has it.
+        func inWindow(_ tier: Tier) -> [HistoryPoint] {
+            let step = Int64(tier.stepSeconds * 1000)
+            return tier.points.filter { $0.t > fromMS && $0.t - step < toMS }
         }
+        // The record that reaches furthest back into the window, the finest
+        // of those within a minute of that. Usually the finest whose span
+        // covers the window; but an agent that had to leave its samples out
+        // of the history it sent (it keeps a message under 1 MiB) leaves
+        // the samples holding only the seconds since the app connected,
+        // while the 30-second means cover the whole quarter hour.
+        let inside = tiers.map(inWindow)
+        var chosen = tiers.firstIndex { now.timeIntervalSince(from) <= $0.span + 60 } ?? tiers.count - 1
+        if let earliest = inside.compactMap({ $0.first?.t }).min(),
+           let reaching = inside.firstIndex(where: { ($0.first?.t).map { $0 <= earliest + 60_000 } ?? false }) {
+            chosen = reaching
+        }
+        let held = inside[chosen]
         let tier = tiers[chosen]
 
         var out = JSONObject()
@@ -743,7 +768,7 @@ enum MCPPayload {
         if now.timeIntervalSince(from) > HistoryRings.coarseSpan + 60 {
             notes.append("The app holds at most 48 hours. Anything older is only on the server, if it keeps "
                          + "history there (backgroundHistory.keptOnServerDays): read it on the server with "
-                         + "`~/.local/share/rex-boing-remote/rex-boing-agent history --from \(Int((now.timeIntervalSince(from) / 86400).rounded(.up)))d`.")
+                         + "`\(agentCommand(view)) history --from \(Int((now.timeIntervalSince(from) / 86400).rounded(.up)))d`.")
         }
         if held.isEmpty {
             notes.append("Nothing is held for this window: the app records while it is connected, and the server "
@@ -751,6 +776,13 @@ enum MCPPayload {
         }
         if !notes.isEmpty { out.put("note", notes.joined(separator: " ")) }
         return out.value
+    }
+
+    /// The agent's path on the server, as a command line there starts it.
+    static func agentCommand(_ view: MCPServerView) -> String {
+        (view.hello?.agent?.os ?? view.server.os) == "windows"
+            ? #"%LOCALAPPDATA%\RexBoingRemote\rex-boing-agent.exe"#
+            : "~/.local/share/rex-boing-remote/rex-boing-agent"
     }
 
     // MARK: - get_server_process_history

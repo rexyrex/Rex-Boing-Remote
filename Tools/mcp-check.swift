@@ -508,8 +508,35 @@ struct MCPCheck {
               && quarter["summary"]?["cpuPercent"]?["max"] == 99 && quarter["summary"]?["cpuPercent"]?["maxAt"] != nil,
               "ten minutes come from the samples, with the peak and when it was")
         let older = MCPPayload.history(longView, from: now.addingTimeInterval(-5 * 86400), to: now, points: 60, series: [.cpuPercent], now: now)
-        check((older["note"]?.stringValue ?? "").contains("rex-boing-agent history --from 5d"),
+        check((older["note"]?.stringValue ?? "").contains("~/.local/share/rex-boing-remote/rex-boing-agent history --from 5d"),
               "asking past 48 hours points to the history kept on the server")
+        var windowsView = longView
+        windowsView.server.os = "windows"
+        let olderOnWindows = MCPPayload.history(windowsView, from: now.addingTimeInterval(-5 * 86400), to: now, points: 60, series: [.cpuPercent], now: now)
+        check((olderOnWindows["note"]?.stringValue ?? "").contains(#"%LOCALAPPDATA%\RexBoingRemote\rex-boing-agent.exe history --from 5d"#),
+              "and on Windows, to where the agent is there")
+
+        // An agent that left its samples out of the history it sent (to keep
+        // it under 1 MiB): the app's samples hold only the seconds since it
+        // connected, while the 30-second means cover the whole quarter hour.
+        var thinRings = HistoryRings(interval: 2)
+        var means = WireHistory.Tier(step: HistoryRings.mediumStep)
+        let meanTimes = (0..<40).map { nowMS / 30_000 * 30_000 - Int64(39 - $0) * 30_000 }
+        means.t = meanTimes
+        means.cpu = meanTimes.map { _ in 0.25 }
+        var thinWire = WireHistory()
+        thinWire.interval = 2
+        thinWire.tiers = [means]
+        thinRings.merge(thinWire, now: now)
+        for back in stride(from: 8, through: 0, by: -2) {
+            var point = HistoryPoint(t: nowMS - Int64(back) * 1000)
+            point[.cpu] = 0.5
+            thinRings.add(point)
+        }
+        let thinQuarter = wire(MCPPayload.history(MCPServerView(server: sparseView.server, state: .live, rings: thinRings),
+                                                  from: now.addingTimeInterval(-900), to: now, points: 60, series: [.cpuPercent], now: now))
+        check(thinQuarter["record"]?["name"] == "30-second means" && (thinQuarter["pointsHeld"]?.intValue ?? 0) >= 29,
+              "a quarter hour the samples hold only seconds of comes from the 30-second means (\(thinQuarter["record"]?["name"]?.stringValue ?? "-"), \(thinQuarter["pointsHeld"]?.intValue ?? 0) points)")
 
         // The quarter-hour tables a background agent kept: "what was busy at 3 a.m."
         // Placed from the quarter hour now is in, not from now itself: "backup"
@@ -549,6 +576,20 @@ struct MCPCheck {
               && (downSnapshot["note"]?.stringValue ?? "").contains("isn't answering")
               && downSnapshot["cpu"] != nil && audit(downSnapshot).isEmpty,
               "a down server's snapshot gives its last readings, their age and why: \(downSnapshot["note"]?.stringValue ?? "-")")
+
+        // A server whose clock is ten minutes slow: a reading that came a
+        // second ago is a second old, and its process table, five seconds
+        // older on its own clock, six.
+        var slow = sparse
+        slow.t = nowMS - 600_000
+        slow.processes?.sampledAt = nowMS - 605_000
+        let slowView = MCPServerView(server: sparseView.server, state: .live, latest: slow, latestFull: slow,
+                                     receivedAt: now.addingTimeInterval(-1))
+        let slowItem = wire(MCPPayload.listServers([slowView], limit: 5, now: now))["servers"]?.arrayValue?.first
+        let slowSnapshot = wire(MCPPayload.snapshot(slowView, sections: [.cpu], limit: 5, now: now))
+        let slowTable = wire(MCPPayload.processes(slowView, sortBy: .cpu, limit: 5, now: now))
+        check(slowItem?["vitals"]?["ageSeconds"] == 1 && slowSnapshot["ageSeconds"] == 1 && slowTable["ageSeconds"] == 6,
+              "ages go by the server's own clock, so a slow one's live readings aren't minutes old (\(slowSnapshot["ageSeconds"]?.intValue ?? -1), \(slowTable["ageSeconds"]?.intValue ?? -1))")
         let attention = MCPServerView(server: Demo.machines[0].server, state: .attention(.hostKeyChanged))
         let attentionItem = MCPPayload.listServers([attention], limit: 5, now: now)["servers"]?.arrayValue?.first
         check(attentionItem?["state"] == "down" && attentionItem?["needsAttention"] == true && attentionItem?["vitals"] == nil,

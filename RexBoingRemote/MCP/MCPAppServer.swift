@@ -28,6 +28,12 @@ final class MCPAppServer {
     /// app should not report every server as connecting.
     var startupWait: TimeInterval = 10
 
+    /// How long a call for process history waits for the history a
+    /// server's background agent was just asked for.
+    var historyWait: TimeInterval = 5
+    /// Since when each server's newer history has been waited for.
+    private var historyAsked: [Server.ID: Date] = [:]
+
     private let servers: Servers
     private let portName: String
     private let startedAt = Date()
@@ -160,9 +166,26 @@ final class MCPAppServer {
             if now.timeIntervalSince(startedAt) < startupWait, Self.isFirstConnect(connection) {
                 return .retry(afterMs: 300, message: "Still connecting to \(server.name).")
             }
+            if let wait = awaitHistory(connection, now: now) { return wait }
             return .result(MCPPayload.processHistory(
                 Self.view(server, connection), at: at, from: from, to: to, limit: limit, rows: rows, sortBy: sortBy, now: now))
         }
+    }
+
+    /// The quarter-hour tables a background agent keeps come with its
+    /// history message, which a stream sends when it starts: one that has
+    /// run for hours on vitals has none newer. So a server that keeps
+    /// history is asked for what it kept since (at most once a minute), and
+    /// the call waits a few seconds for the answer.
+    private func awaitHistory(_ connection: ServerConnection, now: Date) -> Reply? {
+        if connection.refreshHistory() { historyAsked[connection.id] = now }
+        guard let asked = historyAsked[connection.id] else { return nil }
+        let answered = connection.historyReceivedAt.map { $0 >= asked } ?? false
+        if !answered, connection.state == .live, now.timeIntervalSince(asked) < historyWait {
+            return .retry(afterMs: 300, message: "Asked \(connection.server.name) for the history it kept; waiting for it.")
+        }
+        historyAsked[connection.id] = nil
+        return nil
     }
 
     /// Connecting, and never yet heard from in this run of the app.
@@ -175,7 +198,8 @@ final class MCPAppServer {
             server: server, state: connection.state, downSince: connection.downSince, lastFailure: connection.lastFailure,
             hello: connection.hello,
             notices: connection.notices, latest: connection.lastSample, latestFull: connection.lastFullSample,
-            detailTimes: connection.detailTimes, background: connection.background, rings: connection.rings, appTables: connection.processHistory.samples)
+            detailTimes: connection.detailTimes, background: connection.background, rings: connection.rings, appTables: connection.processHistory.samples,
+            receivedAt: connection.lastSampleAt)
     }
 
     // MARK: - Full detail
