@@ -5,6 +5,7 @@ package collect
 // other Arm boards on some kernels). No build tag: see collect_linuxfs.go.
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -715,7 +716,7 @@ func (c *linuxCollector) sampleThermal(full bool, gpus []wire.GPU, now time.Time
 		if !s.valid || (!full && (!s.headline || s.fullOnly)) {
 			continue
 		}
-		v := float64(int(s.value*10+0.5)) / 10
+		v := math.Round(s.value*10) / 10 // below zero too (an outdoor Pi)
 		if full {
 			out.Sensors = append(out.Sensors, wire.Sensor{Key: s.key, Label: s.label, Celsius: v, Category: s.category, High: s.high, Critical: s.crit})
 		}

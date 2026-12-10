@@ -4,6 +4,7 @@ package collect
 // /sys/class/power_supply. No build tag: see collect_linuxfs.go.
 
 import (
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -110,13 +111,22 @@ func (c *linuxCollector) discoverRAPL(now time.Time) {
 }
 
 // sampleRAPL returns package and core watts over the window.
+//
+// A kind is reported only when every zone of it gave a reading: a two-socket
+// server whose second counter failed once would otherwise show half its
+// power for that sample.
 func (c *linuxCollector) sampleRAPL(interval float64, resync bool) (pkg, core *float64) {
 	var sums [2]float64
-	var have [2]bool
+	var have, missing [2]bool
 	for _, z := range c.power.zones {
+		i := 0
+		if z.kind == "core" {
+			i = 1
+		}
 		v, ok := linuxReadUint(z.energy)
 		if !ok {
 			z.have = false
+			missing[i] = true
 			continue
 		}
 		valid := z.have && !resync && interval > 0
@@ -132,24 +142,22 @@ func (c *linuxCollector) sampleRAPL(interval float64, resync bool) (pkg, core *f
 		}
 		z.prev, z.have = v, true
 		if !valid {
+			missing[i] = true
 			continue
 		}
 		w := float64(delta) / 1e6 / interval
 		if w > 5000 { // a counter reset, not a reading
+			missing[i] = true
 			continue
-		}
-		i := 0
-		if z.kind == "core" {
-			i = 1
 		}
 		sums[i] += w
 		have[i] = true
 	}
-	round := func(v float64) *float64 { return wire.F(float64(int(v*100+0.5)) / 100) }
-	if have[0] {
+	round := func(v float64) *float64 { return wire.F(math.Round(v*100) / 100) }
+	if have[0] && !missing[0] {
 		pkg = round(sums[0])
 	}
-	if have[1] {
+	if have[1] && !missing[1] {
 		core = round(sums[1])
 	}
 	return pkg, core
@@ -205,11 +213,24 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 
 	var energyNow, energyFull, watts float64
 	var haveEnergy, haveWatts = true, false
+	// inWh: every battery's charge is in µWh, reported so or converted, so
+	// the sums are energy and give the time remaining; otherwise they only
+	// give a percentage.
+	inWh := true
 	var status string
 	for i, dir := range bs.batteries {
 		get := func(name string) (float64, bool) {
 			v, ok := linuxReadInt(filepath.Join(dir, name))
 			return float64(v), ok
+		}
+		var volt float64
+		voltRead, haveVolt := false, false
+		voltage := func() (float64, bool) { // read once, and only if needed
+			if !voltRead {
+				volt, haveVolt = get("voltage_now")
+				voltRead = true
+			}
+			return volt, haveVolt
 		}
 		st, _ := linuxReadValue(filepath.Join(dir, "status"))
 		if i == 0 || st == "Charging" || st == "Discharging" {
@@ -219,8 +240,8 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 			watts += linuxAbs(pw) / 1e6
 			haveWatts = true
 		} else if cur, ok := get("current_now"); ok {
-			if volt, ok := get("voltage_now"); ok {
-				watts += linuxAbs(cur) * volt / 1e12
+			if v, ok := voltage(); ok {
+				watts += linuxAbs(cur) * v / 1e12
 				haveWatts = true
 			}
 		}
@@ -229,6 +250,14 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 		if !ok1 || !ok2 {
 			en, ok1 = get("charge_now")
 			ef, ok2 = get("charge_full")
+			// Charge (µAh) at the present voltage is energy (µWh): batteries
+			// of both kinds add up, and the time remaining (charge over
+			// current, the voltage cancels) can be worked out.
+			if v, ok := voltage(); ok && v > 0 {
+				en, ef = en*v/1e6, ef*v/1e6
+			} else {
+				inWh = false
+			}
 		}
 		if ok1 && ok2 && ef > 0 {
 			energyNow += en
@@ -250,7 +279,7 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 	b.Charging = status == "Charging"
 	b.PluggedIn = plugged || status == "Charging" || status == "Full" || status == "Not charging"
 	if haveWatts {
-		w := wire.F(float64(int(watts*100+0.5)) / 100)
+		w := wire.F(math.Round(watts*100) / 100)
 		switch {
 		case b.Charging:
 			b.ChargingWatts = w
@@ -269,14 +298,14 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 	}
 	volt, haveVolt := get("voltage_now")
 	if haveVolt && volt > 0 {
-		b.Voltage = wire.F(float64(int(volt/1e4+0.5)) / 100)
+		b.Voltage = wire.F(math.Round(volt/1e4) / 100)
 	}
 	if cur, ok := get("current_now"); ok {
 		a := linuxAbs(cur) / 1e6
 		if status == "Discharging" {
 			a = -a
 		}
-		b.Amperage = wire.F(float64(int(a*1000+0.5)) / 1000)
+		b.Amperage = wire.F(math.Round(a*1000) / 1000) // negative while discharging: round, not truncate
 	}
 	if n, ok := get("cycle_count"); ok && n > 0 {
 		b.CycleCount = wire.I(int(n))
@@ -308,24 +337,22 @@ func (c *linuxCollector) sampleBattery(full bool) *wire.Battery {
 	if h, err := linuxReadValue(filepath.Join(dir, "health")); err == nil && h != "" && h != "Unknown" {
 		b.Condition = h
 	}
+	// The driver's own estimate covers its one battery; with two (ThinkPads)
+	// the time comes from both batteries' energy over their combined draw.
+	single := len(bs.batteries) == 1
+	energyKnown := haveEnergy && inWh && haveWatts && watts > 0
 	switch status {
 	case "Discharging":
-		if s, ok := get("time_to_empty_now"); ok && s > 0 {
+		if s, ok := get("time_to_empty_now"); single && ok && s > 0 {
 			b.TimeRemainingMinutes = wire.I(int(s / 60))
-		} else if haveEnergy && haveWatts && watts > 0 {
-			if en, ok := get("energy_now"); ok {
-				b.TimeRemainingMinutes = wire.I(int(en / 1e6 / watts * 60))
-			}
+		} else if energyKnown {
+			b.TimeRemainingMinutes = wire.I(int(energyNow / 1e6 / watts * 60))
 		}
 	case "Charging":
-		if s, ok := get("time_to_full_now"); ok && s > 0 {
+		if s, ok := get("time_to_full_now"); single && ok && s > 0 {
 			b.TimeRemainingMinutes = wire.I(int(s / 60))
-		} else if haveWatts && watts > 0 {
-			en, ok1 := get("energy_now")
-			ef, ok2 := get("energy_full")
-			if ok1 && ok2 && ef > en {
-				b.TimeRemainingMinutes = wire.I(int((ef - en) / 1e6 / watts * 60))
-			}
+		} else if energyKnown && energyFull > energyNow {
+			b.TimeRemainingMinutes = wire.I(int((energyFull - energyNow) / 1e6 / watts * 60))
 		}
 	}
 	return b

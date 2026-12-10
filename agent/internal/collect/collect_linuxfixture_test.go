@@ -477,6 +477,39 @@ func TestLinuxAMDGPU(t *testing.T) {
 	}
 }
 
+// A GPU asleep when the agent starts has its clock states read once it
+// wakes; a power1_average that cannot be read gives way to power1_input.
+func TestLinuxAMDGPUWakesAndPowerFallback(t *testing.T) {
+	c, root := linuxTFixture(t, "linux-amd-desktop")
+	dev := "sys/class/drm/card0/device/"
+	hw := dev + "hwmon/hwmon7/"
+	linuxTPut(t, root, dev+"power/runtime_status", "suspended\n")
+	if g := c.Sample(wire.DetailVitals).GPUs[0]; g.MaxClockMHz != nil {
+		t.Fatalf("asleep at start, yet a max clock: %v", *g.MaxClockMHz)
+	}
+	linuxTPut(t, root, dev+"power/runtime_status", "active\n")
+	// Listed, but the firmware cannot answer it: every read fails.
+	if err := os.Remove(filepath.Join(root, hw, "power1_average")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, hw, "power1_average"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linuxTPut(t, root, hw+"power1_input", "80000000\n")
+	c.rediscoverNext()
+	c.gpu.cards[0].hwPowerAlt = filepath.Join(root, hw, "power1_input") // found at discovery on a real system
+	g := c.Sample(wire.DetailVitals).GPUs[0]
+	if linuxTF64(g.MaxClockMHz) != 2526 {
+		t.Errorf("max clock after waking: %v", g.MaxClockMHz)
+	}
+	if linuxTF64(g.Watts) != 80 {
+		t.Errorf("watts from power1_input: %v", g.Watts)
+	}
+	if g = c.Sample(wire.DetailVitals).GPUs[0]; linuxTF64(g.Watts) != 80 {
+		t.Errorf("power1_input not kept: %v", g.Watts)
+	}
+}
+
 func linuxTSensorKeys(th *wire.Thermal) string {
 	var keys []string
 	for _, s := range th.Sensors {
@@ -914,6 +947,31 @@ func TestLinuxRAPL(t *testing.T) {
 	linuxTNear(t, "wrapped package", linuxTF64(s.Power.PackageWatts), 4.00085/s.Interval, 0.006)
 }
 
+// A two-socket server reports package power only when both packages gave
+// a reading: one that failed would halve it for a sample.
+func TestLinuxRAPLTwoPackages(t *testing.T) {
+	linuxTNeedColons(t)
+	c, root := linuxTFixture(t, "linux-intel-hybrid")
+	pkg1 := "sys/class/powercap/intel-rapl:2/"
+	linuxTPut(t, root, pkg1+"name", "package-1\n")
+	linuxTPut(t, root, pkg1+"energy_uj", "1000000\n")
+	linuxTPut(t, root, pkg1+"max_energy_range_uj", "262143328850\n")
+	c.Sample(wire.DetailVitals)
+	linuxTPut(t, root, "sys/class/powercap/intel-rapl:0/energy_uj", "55000000\n")
+	linuxTPut(t, root, pkg1+"energy_uj", "6000000\n")
+	linuxTPause(c, time.Second)
+	s := c.Sample(wire.DetailVitals)
+	linuxTNear(t, "two packages", linuxTF64(s.Power.PackageWatts), 10/s.Interval, 0.012)
+	if err := os.Remove(filepath.Join(root, pkg1, "energy_uj")); err != nil {
+		t.Fatal(err)
+	}
+	linuxTPut(t, root, "sys/class/powercap/intel-rapl:0/energy_uj", "60000000\n")
+	linuxTPause(c, time.Second)
+	if s = c.Sample(wire.DetailVitals); s.Power != nil && s.Power.PackageWatts != nil {
+		t.Errorf("one package of two reported: %v", *s.Power.PackageWatts)
+	}
+}
+
 func TestLinuxRAPLDenied(t *testing.T) {
 	linuxTNeedColons(t)
 	if os.Geteuid() == 0 {
@@ -965,6 +1023,50 @@ func TestLinuxBattery(t *testing.T) {
 		if b := c.Sample(wire.DetailFull).Battery; b != nil {
 			t.Errorf("%s has no battery, got %+v", name, b)
 		}
+	}
+}
+
+// Two batteries (ThinkPads drain one, then the other): the time left is
+// both batteries' energy over the combined draw, not the first one's.
+func TestLinuxBatteryTwo(t *testing.T) {
+	c, root := linuxTFixture(t, "linux-intel-hybrid")
+	bat1 := "sys/class/power_supply/BAT1/"
+	for f, v := range map[string]string{"type": "Battery", "status": "Unknown", "energy_now": "20000000",
+		"energy_full": "23000000", "power_now": "0", "capacity": "87"} {
+		linuxTPut(t, root, bat1+f, v+"\n")
+	}
+	b := c.Sample(wire.DetailFull).Battery
+	if b.TimeRemainingMinutes == nil || *b.TimeRemainingMinutes != 546 /* 66 Wh at 7.25 W */ {
+		t.Errorf("two batteries: %v minutes", b.TimeRemainingMinutes)
+	}
+	linuxTNear(t, "combined percentage", b.Percentage, 66.0/79.8, 1e-9)
+}
+
+// A battery that counts charge (µAh) rather than energy, as many do
+// through ACPI: the time left is charge over current.
+func TestLinuxBatteryCharge(t *testing.T) {
+	c, root := linuxTFixture(t, "linux-intel-hybrid")
+	bat := "sys/class/power_supply/BAT0/"
+	for _, f := range []string{"energy_now", "energy_full", "energy_full_design", "power_now"} {
+		if err := os.Remove(filepath.Join(root, bat, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, v := range map[string]string{"charge_now": "3000000", "charge_full": "3500000",
+		"charge_full_design": "3600000", "current_now": "1234500"} {
+		linuxTPut(t, root, bat+f, v+"\n")
+	}
+	b := c.Sample(wire.DetailFull).Battery
+	if b.TimeRemainingMinutes == nil || *b.TimeRemainingMinutes != 145 /* 3 Ah at 1.2345 A */ {
+		t.Errorf("charge battery: %v minutes", b.TimeRemainingMinutes)
+	}
+	if linuxTF64(b.Amperage) != -1.235 || *b.MaxCapacity != 3500 {
+		t.Errorf("charge battery %+v (amperage %v)", b, linuxTF64(b.Amperage))
+	}
+	linuxTPut(t, root, bat+"status", "Charging\n")
+	b = c.Sample(wire.DetailFull).Battery
+	if b.TimeRemainingMinutes == nil || *b.TimeRemainingMinutes != 24 /* 0.5 Ah to go */ {
+		t.Errorf("charging: %v minutes", b.TimeRemainingMinutes)
 	}
 }
 

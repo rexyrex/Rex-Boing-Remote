@@ -38,6 +38,9 @@ type linuxGPU struct {
 	// AMD.
 	busy, vramUsed, vramTotal             string
 	hwTemp, hwPower, hwFan, hwPWM, hwFreq string
+	hwPowerAlt                            string // power1_input, kept in case power1_average cannot be read
+	sclk                                  string // pp_dpm_sclk
+	sclkRead                              bool
 	maxClock                              *float64
 }
 
@@ -268,33 +271,51 @@ func (c *linuxCollector) probeAMDGPU(g *linuxGPU, dev string) {
 		hw := filepath.Join(dev, "hwmon", h)
 		set(&g.hwTemp, filepath.Join(hw, "temp1_input"))
 		// Newer kernels report instantaneous power1_input on some ASICs and
-		// drop power1_average; prefer the average when both exist.
+		// drop power1_average; prefer the average when both exist, and keep
+		// the input in reserve for a chip whose firmware lists the average
+		// but cannot answer it (every read fails).
 		set(&g.hwPower, filepath.Join(hw, "power1_input"))
+		input := g.hwPower
 		set(&g.hwPower, filepath.Join(hw, "power1_average"))
+		if g.hwPower != input {
+			g.hwPowerAlt = input
+		}
 		set(&g.hwFan, filepath.Join(hw, "fan1_input"))
 		set(&g.hwPWM, filepath.Join(hw, "pwm1"))
 		set(&g.hwFreq, filepath.Join(hw, "freq1_input"))
 		break
 	}
+	set(&g.sclk, filepath.Join(dev, "pp_dpm_sclk"))
 	if !c.gpuSuspended(g) {
-		// pp_dpm_sclk lists the shader clock states: "2: 2482Mhz *".
-		if data, err := linuxReadFile(filepath.Join(dev, "pp_dpm_sclk")); err == nil {
-			var hi float64
-			for _, line := range strings.Split(string(data), "\n") {
-				f := strings.Fields(line)
-				if len(f) < 2 {
-					continue
-				}
-				v := strings.TrimSuffix(strings.TrimSuffix(f[1], "Mhz"), "MHz")
-				if mhz, err := strconv.ParseFloat(v, 64); err == nil && mhz > hi {
-					hi = mhz
-				}
-			}
-			if hi > 0 {
-				g.maxClock = wire.F(hi)
-			}
+		g.maxClock, g.sclkRead = linuxAMDMaxClock(g.sclk), true
+	}
+}
+
+// linuxAMDMaxClock reads the highest shader clock state from pp_dpm_sclk,
+// which lists them as "2: 2482Mhz *". Reading it wakes a suspended GPU.
+func linuxAMDMaxClock(path string) *float64 {
+	if path == "" {
+		return nil
+	}
+	data, err := linuxReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var hi float64
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		v := strings.TrimSuffix(strings.TrimSuffix(f[1], "Mhz"), "MHz")
+		if mhz, err := strconv.ParseFloat(v, 64); err == nil && mhz > hi {
+			hi = mhz
 		}
 	}
+	if hi > 0 {
+		return wire.F(hi)
+	}
+	return nil
 }
 
 // gpuSuspended reports whether the GPU is runtime-suspended (and therefore
@@ -457,7 +478,11 @@ func (c *linuxCollector) sampleIntelGPU(g *linuxGPU, w *wire.GPU, interval float
 			busy = linuxClamp01(1 - float64(v-idle.prev)/(interval*1000))
 		}
 		idle.prev, idle.have = v, true
-		engines[idle.engine] = busy
+		// Multi-tile xe GPUs have a render and a media GT per tile, under
+		// the same engine names: report each name's busiest.
+		if cur, ok := engines[idle.engine]; !ok || busy > cur {
+			engines[idle.engine] = busy
+		}
 		if busy > w.Utilization {
 			w.Utilization = busy
 		}
@@ -476,6 +501,11 @@ func (c *linuxCollector) sampleIntelGPU(g *linuxGPU, w *wire.GPU, interval float
 }
 
 func (c *linuxCollector) sampleAMDGPU(g *linuxGPU, w *wire.GPU, suspended bool) {
+	if !suspended && !g.sclkRead {
+		// Asleep when it was found: its clock states are read the first
+		// time it is awake.
+		g.maxClock, g.sclkRead = linuxAMDMaxClock(g.sclk), true
+	}
 	w.MaxClockMHz = g.maxClock
 	if suspended {
 		return // utilization 0; everything else would wake it
@@ -503,6 +533,11 @@ func (c *linuxCollector) sampleAMDGPU(g *linuxGPU, w *wire.GPU, suspended bool) 
 		}
 	}
 	if v, ok := readU(g.hwPower); ok {
+		w.Watts = wire.F(float64(v) / 1e6)
+	} else if v, ok := readU(g.hwPowerAlt); ok {
+		// power1_average is listed but cannot be read on this chip: use
+		// power1_input from now on.
+		g.hwPower, g.hwPowerAlt = g.hwPowerAlt, ""
 		w.Watts = wire.F(float64(v) / 1e6)
 	}
 	if v, ok := readU(g.hwFan); ok {
