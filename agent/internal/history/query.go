@@ -115,19 +115,23 @@ func (r *Range) JSON() []byte {
 }
 
 // vitals is the tier that best covers the range: the one whose points reach
-// back furthest into it, the finer of two that reach as far.
+// back furthest into it, the finer of two that reach as far. Windows are
+// aligned to the epoch, so a coarser tier's first window can open minutes
+// before the first sample in it: a serve that started at 10:02 has a
+// five-minute point for 10:00–10:05. So a coarser tier only counts as
+// reaching further when its first window has closed by the time the finer
+// tier's data begins, that is when it holds a whole window the finer one
+// does not; otherwise a serve that has run for an hour would be shown in
+// five-minute means rather than every sample.
 func (r *Range) vitals() RangeTier {
 	best := RangeTier{}
 	bestStart := int64(math.MaxInt64)
-	for _, t := range r.Tiers {
+	for _, t := range r.Tiers { // finest first
 		if len(t.Points) == 0 {
 			continue
 		}
-		start := t.Points[0].T - int64(t.Step*1000)
-		if start < r.From {
-			start = r.From
-		}
-		if start < bestStart {
+		start := max(t.Points[0].T-int64(t.Step*1000), r.From)
+		if len(best.Points) == 0 || (t.Points[0].T <= bestStart && start < bestStart) {
 			best, bestStart = t, start
 		}
 	}
@@ -286,8 +290,8 @@ func (r *Range) writeVitals(b *strings.Builder, v RangeTier, at func(int64) stri
 // quarter hours it led in.
 type processTotal struct {
 	name, user, cmd string
-	pids            map[int32]bool
-	cpuSeconds      float64 // core-seconds
+	pids            map[usageKey]bool // a pid and its start: a reused pid is another process
+	cpuSeconds      float64           // core-seconds
 	gpuSeconds      float64
 	read, write     float64 // bytes
 	memory          uint64
@@ -303,10 +307,10 @@ func (r *Range) totals() []*processTotal {
 			key := row.Name + "\x00" + row.User
 			t := byName[key]
 			if t == nil {
-				t = &processTotal{name: row.Name, user: row.User, cmd: row.Cmd, pids: map[int32]bool{}}
+				t = &processTotal{name: row.Name, user: row.User, cmd: row.Cmd, pids: map[usageKey]bool{}}
 				byName[key] = t
 			}
-			t.pids[row.PID] = true
+			t.pids[usageKey{row.PID, row.Start}] = true
 			t.cpuSeconds += row.CPU / 100 * u.Seconds
 			t.gpuSeconds += row.GPU / 100 * u.Seconds
 			t.read += row.DiskRead * u.Seconds
@@ -323,7 +327,13 @@ func (r *Range) totals() []*processTotal {
 	for _, t := range byName {
 		out = append(out, t)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	// By name, then user: the order ties keep in every list.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].name != out[j].name {
+			return out[i].name < out[j].name
+		}
+		return out[i].user < out[j].user
+	})
 	return out
 }
 
@@ -346,8 +356,8 @@ func (t *processTotal) who() string {
 	if n := len(t.pids); n > 1 {
 		parts = append(parts, fmt.Sprintf("%d processes", n))
 	} else {
-		for pid := range t.pids {
-			parts = append(parts, fmt.Sprintf("pid %d", pid))
+		for key := range t.pids {
+			parts = append(parts, fmt.Sprintf("pid %d", key.pid))
 		}
 	}
 	return t.name + " (" + strings.Join(parts, ", ") + ")"
@@ -480,19 +490,37 @@ func busy(u Usage, cpu float64) float64 {
 	return sum / 1e4
 }
 
-// leaders lists the first three of a usage ranking.
+// usageMeasures are what each usage ranking ranks by.
+var usageMeasures = map[string]func(UsageRow) float64{
+	"cpu":    func(r UsageRow) float64 { return r.CPU },
+	"memory": func(r UsageRow) float64 { return float64(r.Memory) },
+	"disk":   func(r UsageRow) float64 { return r.DiskRead + r.DiskWrite },
+	"gpu":    func(r UsageRow) float64 { return r.GPU },
+}
+
+// leaders lists the first three of a usage ranking. A ranking names pids,
+// and a quarter hour can hold two processes with one pid (one ended and
+// its pid went to a new one), so each pid stands for the busiest of its
+// rows by that measure not listed yet.
 func leaders(u Usage, metric string, text func(UsageRow) string) string {
-	rows := map[int32]UsageRow{}
+	value := usageMeasures[metric]
+	rows := map[int32][]UsageRow{}
 	for _, row := range u.Rows {
-		rows[row.PID] = row
+		rows[row.PID] = append(rows[row.PID], row)
+	}
+	for _, same := range rows {
+		if len(same) > 1 && value != nil {
+			sort.SliceStable(same, func(i, j int) bool { return value(same[i]) > value(same[j]) })
+		}
 	}
 	var parts []string
 	for _, pid := range u.Rank[metric] {
 		if len(parts) == 3 {
 			break
 		}
-		if row, ok := rows[pid]; ok {
-			parts = append(parts, text(row))
+		if same := rows[pid]; len(same) > 0 {
+			parts = append(parts, text(same[0]))
+			rows[pid] = same[1:]
 		}
 	}
 	return strings.Join(parts, ", ")
