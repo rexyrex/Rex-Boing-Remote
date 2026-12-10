@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -401,5 +402,24 @@ func TestNoHistoryWithoutServe(t *testing.T) {
 		if m := s.next(t); m.Type != "sample" {
 			t.Errorf("%s: second line %+v, want a sample", name, m)
 		}
+	}
+}
+
+// Even a sample whose interval is not a number is sent, empty, rather than
+// ending the session; and degrading a sample leaves the collector's own
+// thermal section alone.
+func TestDegradedSampleKeepsTheSession(t *testing.T) {
+	var out bytes.Buffer
+	w := &writer{out: &out, log: io.Discard}
+	thermal := &wire.Thermal{CPUCelsius: wire.F(50), Sensors: []wire.Sensor{{Key: "x", Celsius: math.NaN()}}}
+	if err := w.sample(&wire.Sample{Type: "sample", Seq: 1, Interval: math.NaN(), Thermal: thermal}); err != nil {
+		t.Fatalf("the session ended: %v", err)
+	}
+	var m message
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || !m.Resync || m.Seq != 1 {
+		t.Errorf("sent %q", out.String())
+	}
+	if len(thermal.Sensors) != 1 {
+		t.Errorf("the collector's sensors were cleared")
 	}
 }

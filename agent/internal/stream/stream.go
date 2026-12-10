@@ -249,16 +249,29 @@ func (w *writer) sample(s *wire.Sample) error {
 	if err != nil || len(b)+1 > MaxLine {
 		s.Processes = nil
 		if s.Thermal != nil {
-			s.Thermal.Sensors = nil
+			// A copy: the collector may hand out the same thermal section
+			// again, and its sensors must not go missing from that one.
+			thermal := *s.Thermal
+			thermal.Sensors = nil
+			s.Thermal = &thermal
 		}
 		b, err = json.Marshal(s)
 	}
 	if err != nil || len(b)+1 > MaxLine {
 		if !w.warned {
 			w.warned = true
-			fmt.Fprintf(w.log, "rex-boing-agent: sample %d could not be sent whole (%v); sending it empty\n", s.Seq, err)
+			why := "longer than a line may be"
+			if err != nil {
+				why = err.Error()
+			}
+			fmt.Fprintf(w.log, "rex-boing-agent: sample %d could not be sent whole (%s); sending it empty\n", s.Seq, why)
 		}
-		bare := wire.Sample{Type: s.Type, Seq: s.Seq, T: s.T, Interval: s.Interval, Detail: s.Detail, Resync: true}
+		// The interval too may be what JSON could not carry.
+		interval := s.Interval
+		if math.IsNaN(interval) || math.IsInf(interval, 0) {
+			interval = 0
+		}
+		bare := wire.Sample{Type: s.Type, Seq: s.Seq, T: s.T, Interval: interval, Detail: s.Detail, Resync: true}
 		if b, err = json.Marshal(bare); err != nil {
 			return err
 		}
