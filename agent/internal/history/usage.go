@@ -81,7 +81,7 @@ func (r *Recorder) addUsage(p *wire.Processes) {
 	if r.open.end != 0 && end < r.open.end {
 		// The clock went back: drop the usage from the old timeline.
 		i := sort.Search(len(r.usage), func(i int) bool { return r.usage[i].End >= end })
-		r.usage = r.usage[:i]
+		r.usage = dropBack(r.usage, i)
 		r.open = usageWindow{}
 	}
 	if r.open.end != 0 && end != r.open.end {

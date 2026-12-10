@@ -194,6 +194,14 @@ func (t *tier) add(p Point) {
 	t.prune(p.T)
 }
 
+// last is the time of the newest point, or 0.
+func (t *tier) last() int64 {
+	if n := len(t.points); n > 0 {
+		return t.points[n-1].T
+	}
+	return 0
+}
+
 // truncateFrom drops the points at or after ms.
 func (t *tier) truncateFrom(ms int64) {
 	i := sort.Search(len(t.points), func(i int) bool { return t.points[i].T >= ms })
@@ -307,11 +315,27 @@ func (r *Recorder) SetKeepDays(days int, now int64) {
 func (r *Recorder) pruneProcesses(now int64) {
 	cut := now - r.keep.Processes.Milliseconds()
 	if i := sort.Search(len(r.procs), func(i int) bool { return r.procs[i].SampledAt > cut }); i > 0 {
-		r.procs = append(r.procs[:0], r.procs[i:]...)
+		r.procs = dropFront(r.procs, i)
 	}
 	if i := sort.Search(len(r.usage), func(i int) bool { return r.usage[i].End > cut }); i > 0 {
-		r.usage = append(r.usage[:0], r.usage[i:]...)
+		r.usage = dropFront(r.usage, i)
 	}
+}
+
+// dropFront removes s's first n elements in place. The slots it leaves at
+// the end are cleared: they would otherwise keep the dropped tables' rows
+// alive for as long as the slice lives (a month's, after the retention is
+// cut to two days).
+func dropFront[T any](s []T, n int) []T {
+	m := copy(s, s[n:])
+	clear(s[m:])
+	return s[:m]
+}
+
+// dropBack removes what follows s's first n elements, clearing their slots.
+func dropBack[T any](s []T, n int) []T {
+	clear(s[n:])
+	return s[:n]
 }
 
 // Add records one sample's vitals. Samples whose rates are not valid
@@ -325,12 +349,19 @@ func (r *Recorder) Add(s *wire.Sample) {
 
 // AddPoint records one fine point and folds it into the coarser windows.
 func (r *Recorder) AddPoint(p Point) {
-	if n := len(r.fine.points); n > 0 && p.T < r.fine.points[n-1].T {
-		// The clock went back: everything recorded "after" now is from
-		// the old timeline, open windows included.
+	if n := len(r.fine.points); n > 0 && p.T <= r.fine.points[n-1].T {
+		// The clock went back: everything recorded at or "after" now is
+		// from the old timeline, open windows included. The finest tier
+		// still holds the points before now, so the windows they fall in
+		// are folded from it again (as Load does) rather than lost: a
+		// two-second step back would otherwise cost up to five minutes of
+		// the coarser tiers.
+		r.fine.truncateFrom(p.T)
 		r.medium.truncateFrom(p.T)
 		r.coarse.truncateFrom(p.T)
 		r.mediumBucket, r.coarseBucket = bucket{}, bucket{}
+		r.refold(&r.medium, &r.mediumBucket, r.fine.points, r.medium.last())
+		r.refold(&r.coarse, &r.coarseBucket, r.fine.points, r.coarse.last())
 	}
 	r.fine.add(p)
 	r.fold(&r.medium, &r.mediumBucket, p)
@@ -359,13 +390,17 @@ func (r *Recorder) AddProcesses(p *wire.Processes) {
 		return
 	}
 	r.addUsage(p)
-	if p.SampledAt < r.procEnd-ProcessStep.Milliseconds() {
-		// The clock went back: drop the tables from the old timeline.
-		i := sort.Search(len(r.procs), func(i int) bool { return r.procs[i].SampledAt >= p.SampledAt })
-		r.procs = r.procs[:i]
+	end := bucketEnd(p.SampledAt, ProcessStep)
+	if end < r.procEnd {
+		// The clock went back to an earlier quarter hour (a table taken
+		// right on its boundary belongs to the one before): drop the
+		// tables of that quarter hour and later, from the old timeline,
+		// so the tables stay one per quarter hour in time order.
+		cut := end - ProcessStep.Milliseconds()
+		i := sort.Search(len(r.procs), func(i int) bool { return r.procs[i].SampledAt > cut })
+		r.procs = dropBack(r.procs, i)
 		r.procBest, r.procEnd = nil, 0
 	}
-	end := bucketEnd(p.SampledAt, ProcessStep)
 	if r.procBest != nil && end != r.procEnd {
 		r.procs = append(r.procs, *r.procBest)
 		r.procBest = nil
@@ -437,9 +472,11 @@ func trimProcesses(p *wire.Processes) wire.Processes {
 			continue
 		}
 		rows = append(rows, wire.ProcessRow{PID: row.PID, Name: row.Name, User: row.User, Start: row.Start,
-			Cmd: truncate(row.Cmd, maxCmd), CPU: finite(row.CPU), Memory: row.Memory, Threads: row.Threads})
+			Cmd: truncate(row.Cmd, maxCmd), CPU: round(finite(row.CPU), 1), Memory: row.Memory, Threads: row.Threads})
 	}
-	return wire.Processes{Count: p.Count, SampledAt: p.SampledAt, Interval: p.Interval,
+	// Rounded as the macOS agent rounds them (Shared/History.swift): CPU to
+	// a tenth of a percent, the interval to the millisecond.
+	return wire.Processes{Count: p.Count, SampledAt: p.SampledAt, Interval: round(p.Interval, 3),
 		GPUAttribution: false, Rows: rows, Rank: rank}
 }
 
@@ -627,7 +664,12 @@ func appendTier(b []byte, step float64, points []Point) []byte {
 // zeros ("0.5", "12", "0.0125").
 func appendNumber(b []byte, v float64, decimals int) []byte {
 	scale := math.Pow(10, float64(decimals))
-	v = math.Round(v*scale) / scale
+	// A value so large that scaling it overflows has no decimals to round,
+	// and must not come out as +Inf, which is not JSON: one such number
+	// would make the whole file unreadable.
+	if r := math.Round(v*scale) / scale; !math.IsInf(r, 0) {
+		v = r
+	}
 	if v == 0 {
 		return append(b, '0') // also turns -0 into 0
 	}
@@ -708,6 +750,20 @@ func (r *Recorder) Load(data []byte, now time.Time) error {
 	r.mediumBucket, r.coarseBucket = bucket{}, bucket{}
 	r.refold(&r.medium, &r.mediumBucket, fine, savedMedium)
 	r.refold(&r.coarse, &r.coarseBucket, fine, savedCoarse)
+	// A window that serve was down for the end of is closed already: no
+	// sample can fall in it any more. Close it now, as the next sample
+	// would. Left open, a save before that sample would lose it for good,
+	// since the finest tier, which held its points, has aged out by then
+	// after a long enough stop.
+	for _, w := range []struct {
+		t *tier
+		b *bucket
+	}{{&r.medium, &r.mediumBucket}, {&r.coarse, &r.coarseBucket}} {
+		if w.b.end != 0 && w.b.end < nowMS {
+			w.t.add(w.b.point())
+			*w.b = bucket{}
+		}
+	}
 	r.medium.prune(nowMS)
 	r.coarse.prune(nowMS)
 
