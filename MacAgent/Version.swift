@@ -1,2 +1,2 @@
 // Set by Scripts/set-version.sh from VERSION; keep in step with the app.
-let agentVersion = "0.4.2"
+let agentVersion = "0.5.0"
