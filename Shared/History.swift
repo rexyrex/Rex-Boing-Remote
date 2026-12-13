@@ -503,6 +503,11 @@ struct HistoryRings: Sendable {
             kept.cpu = row.cpu.map { (finite($0) * 10).rounded() / 10 }
             kept.memory = row.memory
             kept.threads = row.threads
+            // What it ran under is kept too: "python" at 03:00 is no answer
+            // without the app or container beside it. The trail is not.
+            kept.owner = row.owner
+            kept.ownerKind = row.ownerKind
+            kept.via = row.via
             return kept
         }
         return out

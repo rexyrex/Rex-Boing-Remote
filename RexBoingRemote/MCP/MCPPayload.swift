@@ -644,6 +644,21 @@ enum MCPPayload {
         if let start = row.start, start > 0 {
             out.put("startedAt", Date(timeIntervalSince1970: Double(start) / 1_000_000))
         }
+        // What it runs under, where the agent says: an app or simulator on a
+        // Mac, a container or service on Linux, or failing those the
+        // outermost process that started it; and the master process between.
+        if let name = row.owner, !name.isEmpty {
+            var owner = JSONObject()
+            owner.put("kind", row.ownerKind ?? "process")
+            owner.put("name", name)
+            owner.put("pid", row.ownerPid)
+            owner.put("via", row.via)
+            owner.put("viaPid", row.viaPid)
+            out.put("owner", object: owner)
+        }
+        out.put("parentPid", row.ppid)
+        let parents = (row.parents ?? []).compactMap(\.name).filter { !$0.isEmpty }
+        if !parents.isEmpty { out.put("startedBy", array: parents.map { .string($0) }) }
         return out
     }
 
@@ -814,6 +829,9 @@ enum MCPPayload {
                 wire.cpu = row.cpuPercent
                 wire.memory = row.memoryBytes
                 wire.threads = row.threadCount > 0 ? row.threadCount : nil
+                wire.owner = row.owner?.name
+                wire.ownerKind = row.owner?.kind.rawValue
+                wire.via = row.owner?.via?.name
                 return wire
             }
             let quarter = HistoryRings.bucketEnd(at, step: HistoryRings.processStep)

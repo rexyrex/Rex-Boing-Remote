@@ -445,7 +445,7 @@ private struct HistoryReadout: View {
                         Text(row.displayName).lineLimit(1).truncationMode(.middle)
                         Text(String(format: "%.0f%%", row.cpuPercent)).foregroundStyle(Palette.cpu)
                     }
-                    .help(row.commandLine ?? row.name)
+                    .help([row.commandLine ?? row.name, row.ownerSentence].compactMap { $0 }.joined(separator: "\n"))
                 }
             }
             .dashFont(9.5)

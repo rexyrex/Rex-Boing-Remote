@@ -178,7 +178,11 @@ enum MCPTools {
             description: "The top processes on one server now, as its dashboard ranks them by CPU, memory, GPU or "
                 + "disk: pid, name, user, command line (the agent removes passwords and tokens before it leaves "
                 + "the server), CPU as percent of one core (as top shows it, so it can pass 100), resident "
-                + "memory, GPU and disk use, threads and start time. The agent ranks at most 20 per measure. "
+                + "memory, GPU and disk use, threads and start time; and where the agent can tell, owner (what "
+                + "the process runs under: kind container or service on Linux, app or simulator on a Mac, else "
+                + "process for the outermost process that started it; with name, pid, and via, the master process "
+                + "between), parentPid and startedBy (its ancestors' names, nearest first). The agent ranks at "
+                + "most 20 per measure. "
                 + "Asks the server for full detail while you ask, so a first call can take a few seconds.",
             inputSchema: schema([
                 "server": serverProperty,

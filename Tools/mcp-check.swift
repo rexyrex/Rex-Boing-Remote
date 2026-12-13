@@ -290,7 +290,7 @@ struct MCPCheck {
 
         /// Keys whose numbers carry no unit, or a count.
         let unitless: Set<String> = [
-            "pid", "processes", "threads", "zombies", "physicalCores", "logicalCores", "performanceCores", "efficiencyCores",
+            "pid", "parentPid", "viaPid", "processes", "threads", "zombies", "physicalCores", "logicalCores", "performanceCores", "efficiencyCores",
             "coreCount", "index", "updates", "securityUpdates", "containers", "cycleCount", "processCount", "total", "live",
             "protocol", "energyImpact", "wakeupsPerSecond", "oneMinute", "fiveMinutes", "fifteenMinutes", "pointsHeld",
             "keptOnServerDays",
@@ -467,6 +467,15 @@ struct MCPCheck {
         crowded.gpus = (0..<40).map { index in var gpu = WireGPU(); gpu.name = "GPU \(index)"; gpu.utilization = 0.5; return gpu }
         crowded.processes?.rows = (1...20).map { pid in var row = WireProcessRow(); row.pid = Int32(pid); row.name = "p\(pid)"; row.cpu = Double(pid); return row }
         crowded.processes?.rank = ["cpu": (1...20).reversed().map { Int32($0) }]
+        // The busiest is a model runner in a container, started by the server beside it.
+        crowded.processes?.rows?[19].ppid = 19
+        crowded.processes?.rows?[19].owner = "ollama"
+        crowded.processes?.rows?[19].ownerKind = "container"
+        crowded.processes?.rows?[19].via = "ollama serve"
+        crowded.processes?.rows?[19].viaPid = 19
+        crowded.processes?.rows?[19].parents = [("ollama serve", 19), ("containerd-shim-runc-v2", 7)].map { name, pid in
+            var parent = WireProcessAncestor(); parent.name = name; parent.pid = Int32(pid); return parent
+        }
         let crowdedView = MCPServerView(server: sparseView.server, state: .live, latest: crowded, latestFull: crowded)
         let crowdedSnapshot = wire(MCPPayload.snapshot(crowdedView, sections: MCPSnapshotSection.allCases, limit: 25, now: now))
         check(crowdedSnapshot["thermal"]?["sensors"]?.arrayValue?.count == 25 && crowdedSnapshot["thermal"]?["sensorsTotal"] == 500
@@ -484,6 +493,13 @@ struct MCPCheck {
         check(topFive["processes"]?.arrayValue?.count == 5 && topFive["total"] == 20 && topFive["truncated"] == true
               && topFive["processes"]?.arrayValue?.first?["pid"] == 20,
               "processes are cut to the limit, busiest first, and say so")
+        let runner = topFive["processes"]?.arrayValue?.first
+        check(runner?["owner"] == ["kind": "container", "name": "ollama", "via": "ollama serve", "viaPid": 19]
+              && runner?["parentPid"] == 19 && runner?["startedBy"] == ["ollama serve", "containerd-shim-runc-v2"],
+              "a process says what it runs under: its container, the master process between, and its parents")
+        let plain = topFive["processes"]?.arrayValue?.last
+        check(plain?["owner"] == nil && plain?["parentPid"] == nil && plain?["startedBy"] == nil,
+              "and says nothing where the agent said nothing")
 
         var longRings = HistoryRings(interval: 2, started: now.addingTimeInterval(-50 * 3600))
         let nowMS = Int64(now.timeIntervalSince1970 * 1000)
@@ -548,6 +564,7 @@ struct MCPCheck {
         for (hoursAgo, name, cpu) in [(5.0, "backup", 95.0), (5.05, "cron", 30.0), (3.0, "rsync", 80.0), (1.0, "node", 12.0)] {
             var row = WireProcessRow(); row.pid = Int32(cpu); row.name = name; row.user = "alex"; row.cpu = cpu; row.memory = 1 << 28
             row.cmd = name + " --password=hunter2-already-redacted-by-the-agent"
+            row.owner = name + ".service"; row.ownerKind = "service"; row.via = "systemd-run"; row.ppid = 1
             var table = WireProcesses(); table.count = 300; table.interval = 15; table.rows = [row]; table.rank = ["cpu": [row.pid!]]
             table.sampledAt = anchorMS - Int64(hoursAgo * 3_600_000)
             awayRings.add(processes: table)
@@ -560,6 +577,8 @@ struct MCPCheck {
         check(atFive["tables"]?.arrayValue?.count == 1 && fiveTable?["source"] == "server"
               && fiveTable?["processes"]?.arrayValue?.first?["name"] == "backup",
               "a moment gives the server's table for its quarter hour, the busiest moment of it")
+        check(fiveTable?["processes"]?.arrayValue?.first?["owner"] == ["kind": "service", "name": "backup.service", "via": "systemd-run"],
+              "and a kept table still says what each process ran under")
         let window = wire(MCPPayload.processHistory(awayView, at: nil, from: now.addingTimeInterval(-6 * 3600), to: now, limit: 2, rows: 5,
                                                     sortBy: .cpu, now: now))
         let windowNames = window["tables"]?.arrayValue?.compactMap { $0["processes"]?.arrayValue?.first?["name"]?.stringValue } ?? []

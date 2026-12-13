@@ -180,7 +180,7 @@ the argument `mcp`. The tools:
 |---|---|
 | `list_servers` | Every server: how it is reached, its OS and model, whether it is live or down (why, since when, the next try), its CPU, memory, GPU, temperature and power, what needs you (a reboot, failed services, updates, the agent's notices), and whether it keeps history in the background. |
 | `get_server_snapshot` | Everything one server's dashboard shows now: CPU per core, GPUs, memory and swap, sensors and fans, power, pressure stall, network, disks and filesystems, battery and system, part by part if you like. |
-| `get_server_processes` | Its top processes by CPU, memory, GPU or disk, with their command lines. |
+| `get_server_processes` | Its top processes by CPU, memory, GPU or disk, with their command lines and what each runs under (container, service, app or master process). |
 | `get_server_history` | Its vitals over a window of up to the last 48 hours, evened out to a few dozen points with the mean, low and high of each. |
 | `get_server_process_history` | The busiest processes of each quarter hour: what was running at a moment, or the busiest quarter hours of a window. |
 
@@ -219,6 +219,15 @@ the options and registration commands.
 ## What each kind of server reports
 
 <p align="center"><img src="docs/dashboard-lower.png" width="440" alt="Further down a dashboard: the top processes, power, network with the server's address, storage, and every filesystem with its free space."></p>
+
+Each row of the top processes says beside its name what the process runs
+under, because on a server the name alone is `python`, `node` or `gunicorn`:
+the Docker container (by Docker's name for it) or LXC container, the systemd
+service, on a Mac the app or simulator, and failing those the outermost
+process that started it. Where a master process sits between the two it is
+named as well: "authentik-server-1 › authentik", "rexy-pm2.service". The
+tooltip lists the processes that started it. A server shows this once its
+agent is new enough to report it; older agents' rows read as before.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
