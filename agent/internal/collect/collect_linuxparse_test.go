@@ -87,11 +87,11 @@ func TestLinuxSmallParsers(t *testing.T) {
 
 func TestLinuxStatFields(t *testing.T) {
 	line := "4242 (tmux: server (1)) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 3 0 12345 9000000 777 18446744073709551615 1 1\n"
-	comm, state, ticks, threads, start, rss, ok := linuxStatFields([]byte(line))
-	if !ok || comm != "tmux: server (1)" || state != 'S' || ticks != 300 || threads != 3 || start != 12345 || rss != 777 {
-		t.Errorf("stat fields %q %c %d %d %d %d %v", comm, state, ticks, threads, start, rss, ok)
+	comm, state, ppid, ticks, threads, start, rss, ok := linuxStatFields([]byte(line))
+	if !ok || comm != "tmux: server (1)" || state != 'S' || ppid != 1 || ticks != 300 || threads != 3 || start != 12345 || rss != 777 {
+		t.Errorf("stat fields %q %c %d %d %d %d %d %v", comm, state, ppid, ticks, threads, start, rss, ok)
 	}
-	if _, _, _, _, _, _, ok := linuxStatFields([]byte("12 (short) S 1 2")); ok {
+	if _, _, _, _, _, _, _, ok := linuxStatFields([]byte("12 (short) S 1 2")); ok {
 		t.Errorf("a truncated stat line parsed")
 	}
 }

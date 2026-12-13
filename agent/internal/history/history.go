@@ -471,8 +471,11 @@ func trimProcesses(p *wire.Processes) wire.Processes {
 		if !keep[row.PID] {
 			continue
 		}
+		// What it ran under is kept too: "python" at 03:00 is no answer
+		// without the container or service beside it. The trail is not.
 		rows = append(rows, wire.ProcessRow{PID: row.PID, Name: row.Name, User: row.User, Start: row.Start,
-			Cmd: truncate(row.Cmd, maxCmd), CPU: round(finite(row.CPU), 1), Memory: row.Memory, Threads: row.Threads})
+			Cmd: truncate(row.Cmd, maxCmd), CPU: round(finite(row.CPU), 1), Memory: row.Memory, Threads: row.Threads,
+			Owner: row.Owner, OwnerKind: row.OwnerKind, Via: row.Via})
 	}
 	// Rounded as the macOS agent rounds them (Shared/History.swift): CPU to
 	// a tenth of a percent, the interval to the millisecond.

@@ -24,6 +24,15 @@ if "processes" in last:
     rows = {row["pid"] for row in last["processes"]["rows"]}
     for metric, pids in last["processes"]["rank"].items():
         assert set(pids) <= rows, f"rank.{metric} names pids missing from rows"
+    # What a row runs under is optional, and whole when it is there.
+    kinds = {"app", "simulator", "service", "container", "process"}
+    for row in last["processes"]["rows"]:
+        assert ("owner" in row) == ("ownerKind" in row), f"pid {row['pid']}: owner without its kind, or the reverse"
+        if "owner" in row:
+            assert row["owner"] and row["ownerKind"] in kinds, f"pid {row['pid']}: owner {row['owner']!r} of kind {row['ownerKind']!r}"
+        assert "via" not in row or "owner" in row, f"pid {row['pid']}: a master process with no owner"
+        for parent in row.get("parents", []):
+            assert parent["name"] and parent["pid"] != row["pid"], f"pid {row['pid']}: bad ancestor {parent}"
 for line in lines:
     assert len(line) < 1 << 20, "line too long"
 print(f"ok: hello + {len(samples)} samples ({len(full)} full), host {hello['host'].get('hostname')}")

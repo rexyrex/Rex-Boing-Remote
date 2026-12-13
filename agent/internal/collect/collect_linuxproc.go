@@ -37,6 +37,13 @@ type linuxProcInfo struct {
 	path        string
 	cmd         string
 	recheck     bool // described in its first moments: describe once more
+	// What its cgroup says it runs in, read when the process places in a
+	// ranking and again after linuxCgroupTTL. dockerID is set for a Docker
+	// container, whose name is asked of the daemon.
+	cgroupAt  time.Time
+	ownerKind string
+	ownerName string
+	dockerID  string
 }
 
 // linuxProcState keeps the per-process baselines and the last table.
@@ -50,6 +57,7 @@ type linuxProcState struct {
 	zombies  *int
 	users    map[string]string
 	passwd   map[string]string
+	docker   linuxDockerNames
 	buf      []byte
 	argBuf   []byte
 }
@@ -57,7 +65,7 @@ type linuxProcState struct {
 // linuxStatFields parses /proc/[pid]/stat. comm is everything between the
 // first "(" and the last ")", because it may itself contain spaces and
 // parentheses.
-func linuxStatFields(data []byte) (comm string, state byte, ticks uint64, threads int, start uint64, rssPages uint64, ok bool) {
+func linuxStatFields(data []byte) (comm string, state byte, ppid int32, ticks uint64, threads int, start uint64, rssPages uint64, ok bool) {
 	open := bytes.IndexByte(data, '(')
 	closing := bytes.LastIndexByte(data, ')')
 	if open < 0 || closing < open || closing+2 >= len(data) {
@@ -65,8 +73,8 @@ func linuxStatFields(data []byte) (comm string, state byte, ticks uint64, thread
 	}
 	comm = string(data[open+1 : closing])
 	rest := data[closing+2:]
-	// rest[0] is field 3 (state); utime is 14, stime 15, num_threads 20,
-	// starttime 22, rss 24.
+	// rest[0] is field 3 (state); ppid is 4, utime 14, stime 15,
+	// num_threads 20, starttime 22, rss 24.
 	var f [22][]byte
 	n := 0
 	for len(rest) > 0 && n < len(f) {
@@ -93,7 +101,11 @@ func linuxStatFields(data []byte) (comm string, state byte, ticks uint64, thread
 	if !ok5 {
 		rssPages = 0
 	}
-	return comm, state, utime + stime, int(th), start, rssPages, true
+	// A parent that does not parse is only an unknown parent.
+	if parent, okParent := linuxAtou(f[1]); okParent && parent <= math.MaxInt32 {
+		ppid = int32(parent)
+	}
+	return comm, state, ppid, utime + stime, int(th), start, rssPages, true
 }
 
 // linuxProcMinGap is the shortest time between two process scans. Just under
@@ -148,6 +160,8 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 	prevUptime := ps.uptime
 
 	next := make(map[linuxProcKey]*linuxProcInfo, len(names))
+	// Who started whom, for the owners of the rows that place.
+	nodes := make(map[int32]linuxProcNode, len(names))
 	all := make([]wire.ProcessRow, 0, len(names))
 	zombies := 0
 	btime := c.cpu.stat.btime
@@ -167,7 +181,7 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 		if err != nil {
 			continue // exited since the directory was listed
 		}
-		comm, state, ticks, threads, start, rss, ok := linuxStatFields(data)
+		comm, state, ppid, ticks, threads, start, rss, ok := linuxStatFields(data)
 		if !ok {
 			continue
 		}
@@ -197,6 +211,8 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 			if old != nil {
 				fresh.read, fresh.write, fresh.ioOK, fresh.ioDenied = old.read, old.write, old.ioOK, old.ioDenied
 			}
+			// Its cgroup is read again too: a process starts in its
+			// parent's and is moved in its first moments.
 			fresh.recheck = knownAge && age < linuxProcSettle.Seconds()
 			info = fresh
 		}
@@ -238,6 +254,7 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 			}
 		}
 		next[key] = info
+		nodes[key.pid] = linuxProcNode{ppid: ppid, start: row.Start, info: info}
 		all = append(all, row)
 	}
 	ps.prev = next // drops every process that exited
@@ -246,6 +263,7 @@ func (c *linuxCollector) sampleProcesses(now time.Time) *wire.Processes {
 	if rows == nil {
 		rows = []wire.ProcessRow{}
 	}
+	c.describeOwners(rows, nodes, now)
 	// A baseline scan measured no rates: interval 0, as on Windows and
 	// macOS, so history does not take its all-zero CPU for a measurement.
 	interval := 0.0

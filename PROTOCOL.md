@@ -26,7 +26,8 @@ standard input and output. There is no network listener of any kind.
   `network.rxTotal`/`txTotal`, `disk.readTotal`/`writeTotal`,
   `memory.swap.encrypted`, `host.isAppleSilicon` and the host's core counts,
   and in process rows `user`, `start`, `path`, `cmd`, `gpu`, `energy`,
-  `diskRead`, `diskWrite`, `wakeups` and `threads`.
+  `diskRead`, `diskWrite`, `wakeups`, `threads`, `ppid`, `ownerPid` and
+  `viaPid`.
 
 ## Commands
 
@@ -260,6 +261,41 @@ measure against yet (the first scan, or the first after a sleep or a clock
 step) has no rates worth keeping; the Linux and Windows agents send it with
 `interval` 0. Agents strip secrets (tokens, passwords, keys) from `cmd`
 before sending it.
+
+A row may also say what its process belongs to, so that `python` or `node`
+can be told from another:
+
+```json
+{"pid":4171368,"name":"python","ppid":4171301,
+ "owner":"authentik-worker-1","ownerKind":"container",
+ "via":"authentik","viaPid":4171301,
+ "parents":[{"pid":4171301,"name":"authentik"},{"pid":4171169,"name":"dumb-init"},
+            {"pid":4171100,"name":"containerd-shim-runc-v2"}]}
+```
+
+* `ppid`: the parent's pid.
+* `owner` and `ownerKind`: what the process runs under. The kinds are
+  `container` (Docker's name for it where the agent may ask the daemon, else
+  the first 12 characters of its id; an LXC container's name), `service` (a
+  systemd unit, the system's or a user's, with its `.service`), `app` and
+  `simulator` (macOS: the outermost app among the processes that started it,
+  or the booted simulator it runs in), and `process`: none of those, so the
+  owner is the outermost process that started it, and `ownerPid` its pid.
+  An app's, service's or container's own main process has no owner when its
+  name already says it. A kind the app does not know is shown as `process`.
+* `via` and `viaPid`: the master process between the owner and this one,
+  where there is one: the outermost process that started it which is not a
+  shell, a wrapper (`sudo`, `env`, `tini`, a container's shim) or part of the
+  owner. A session's root (`sshd`, `tmux`, `cron`) is named only when
+  nothing under it is. With `ownerKind` `process` the owner is that master
+  process, and `via` is left out.
+* `parents`: the processes that started it, nearest first, without init: at
+  most 6 on Linux and Windows, 8 on macOS. On macOS a trail that ends at
+  launchd carries on at the process the system holds responsible, so an XPC
+  service lists its app.
+
+Every one of these is optional, per row: an agent sends what it can tell.
+History's process tables keep `owner`, `ownerKind` and `via`, not the rest.
 
 #### sleep (macOS)
 

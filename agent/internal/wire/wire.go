@@ -270,6 +270,24 @@ type ProcessRow struct {
 	DiskWrite float64 `json:"diskWrite,omitempty"`
 	Wakeups   float64 `json:"wakeups,omitempty"`
 	Threads   int     `json:"threads,omitempty"`
+	// What the process belongs to, where the agent can tell: its parent,
+	// the container, service or master process it runs under (OwnerKind is
+	// "container", "service" or "process"; macOS also sends "app" and
+	// "simulator"), the master process between the owner and it, and the
+	// processes that started it, nearest first.
+	PPID      int32             `json:"ppid,omitempty"`
+	Owner     string            `json:"owner,omitempty"`
+	OwnerKind string            `json:"ownerKind,omitempty"`
+	OwnerPID  int32             `json:"ownerPid,omitempty"`
+	Via       string            `json:"via,omitempty"`
+	ViaPID    int32             `json:"viaPid,omitempty"`
+	Parents   []ProcessAncestor `json:"parents,omitempty"`
+}
+
+// ProcessAncestor is one of the processes a row's process was started by.
+type ProcessAncestor struct {
+	PID  int32  `json:"pid"`
+	Name string `json:"name"`
 }
 
 type Processes struct {

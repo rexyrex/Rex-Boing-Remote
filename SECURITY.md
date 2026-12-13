@@ -58,6 +58,14 @@ meant to hold up to anyone reading the code.
 - Runs as that user, never as root, and opens no network listener of any kind.
 - Is read-only. It does not signal, change or start anything on the server,
   with one exception you opt into per server: background history.
+- Reads `/proc` and `/sys`, and asks one thing of one other program: on a
+  Linux server whose user may open Docker's socket (root, or a member of the
+  `docker` group), it sends the daemon `GET /containers/json` to learn the
+  names of the running containers, so a busy process reads "grafana" rather
+  than a container id. It keeps only each container's id and name, sends
+  nothing else to the daemon, and asks only while a process in a container it
+  cannot yet name is among the busiest. Where the socket is closed to the
+  user it is not asked for, and containers show their short ids.
 
 ## Background history (optional)
 

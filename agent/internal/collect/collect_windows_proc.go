@@ -66,6 +66,8 @@ func (s *winProcState) scan(gpuPerPID map[int32]float64, gpuAttribution, resync 
 	nowFT := winFiletime(windows.NsecToFiletime(now.UnixNano()))
 	next := make(map[winProcKey]*winProcPrev, len(s.prev)+16)
 	var all []wire.ProcessRow
+	// Who started whom, for the owners of the rows that place.
+	nodes := make(map[int32]procNode, len(s.prev)+16)
 	threads, denied := 0, 0
 
 	var e windows.ProcessEntry32
@@ -87,6 +89,7 @@ func (s *winProcState) scan(gpuPerPID map[int32]float64, gpuAttribution, resync 
 		if !s.fill(&row, pid, next, rates, elapsed, prevFT, nowFT) {
 			denied++
 		}
+		nodes[int32(pid)] = procNode{ppid: int32(e.ParentProcessID), name: row.Name, start: row.Start}
 		all = append(all, row)
 	}
 
@@ -100,6 +103,17 @@ func (s *winProcState) scan(gpuPerPID map[int32]float64, gpuAttribution, resync 
 	rows, rank := Rank(all)
 	if rows == nil {
 		rows = []wire.ProcessRow{}
+	}
+	// What each placed row runs under: the outermost process that started
+	// it, past Explorer, shells and service hosts. Windows keeps a parent's
+	// pid after the parent is gone, so traceLineage drops a "parent" that
+	// started after its child.
+	node := func(pid int32) (procNode, bool) {
+		n, ok := nodes[pid]
+		return n, ok
+	}
+	for i := range rows {
+		setOwner(&rows[i], nodes[rows[i].PID].ppid, traceLineage(rows[i].PID, node), "", "")
 	}
 	s.last = &wire.Processes{
 		Count:          len(all),
