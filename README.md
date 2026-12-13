@@ -36,9 +36,10 @@ a reboot or has failed services.
 - **Works with your SSH setup.** Aliases, jump hosts, `ProxyCommand`,
   1Password and Secretive agents, hardware keys: if `ssh myserver` works in
   Terminal, it works here.
-- **Ask an AI agent.** Claude Code, Codex and other MCP clients can read what
-  the app holds: which servers are up, their readings, top processes and
-  history. Read-only, over a port local to your Mac's login session.
+- **Ask an AI agent.** Claude Code, Codex, Antigravity and other MCP clients
+  can read what the app holds: which servers are up, their readings, top
+  processes and history. Read-only, over a port local to your Mac's login
+  session.
 
 macOS 14 or later on the Mac. Servers: Linux (x86-64, ARM64, ARMv6/7 —
 Raspberry Pi included), macOS 14+, Windows 10/11 and Server 2019+.
@@ -172,6 +173,26 @@ carries this copy's own path:
 claude mcp add --scope user rex-boing-remote -- "/Applications/Rex Boing Remote.app/Contents/MacOS/Rex Boing Remote" mcp
 codex mcp add rex-boing-remote -- "/Applications/Rex Boing Remote.app/Contents/MacOS/Rex Boing Remote" mcp
 ```
+
+Google Antigravity has no such command: it reads its MCP servers from
+`~/.gemini/config/mcp_config.json` when it starts. *Add to Antigravity*, in
+the same place, puts this entry in that file and keeps everything else there
+(the app writes it only when you press Add), or copy the entry and add it
+yourself:
+
+```json
+{
+  "mcpServers": {
+    "rex-boing-remote": {
+      "command": "/Applications/Rex Boing Remote.app/Contents/MacOS/Rex Boing Remote",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Then restart Antigravity, which reads the file only when it starts; the
+server shows under Plugins › Installed › MCP Servers.
 
 Any other MCP client (Claude Desktop, an IDE) takes the same executable with
 the argument `mcp`. The tools:

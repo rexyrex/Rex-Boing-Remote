@@ -501,7 +501,7 @@ private struct AgentAccess: View {
             Toggle(isOn: $settings.mcpEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Let AI agents read your servers' readings")
-                    Text("Agents you add Rex Boing Remote to, such as Claude Code or Codex, can ask what your "
+                    Text("Agents you add Rex Boing Remote to, such as Claude Code, Codex or Antigravity, can ask what your "
                          + "servers report now and what they did over the last 48 hours; they can read, never change anything.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -527,6 +527,108 @@ private struct AgentAccess: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            AntigravityEntry(server: MCPBridge.antigravityServer())
         }
+    }
+}
+
+/// Antigravity's entry. Antigravity has no command that adds a server, so
+/// the entry is shown to copy, and Add puts it in Antigravity's file for the
+/// person, keeping everything else there. The file is only read to show
+/// where it stands, and written only by that button.
+private struct AntigravityEntry: View {
+    let server: AntigravityConfig.Server
+    @State private var state: AntigravityConfig.State = .missing
+    @State private var lastAction: Action?
+
+    private enum Action: Equatable {
+        case copied
+        case added
+        case failed(String)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Add to Antigravity")
+                Spacer()
+                Button(addTitle) { add() }
+                    .controlSize(.small)
+                    .disabled(!canAdd)
+                Button(lastAction == .copied ? "Copied" : "Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(server.snippet, forType: .string)
+                    lastAction = .copied
+                }
+                .controlSize(.small)
+            }
+            Text(server.snippet)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear(perform: refresh)
+        // The file may have been changed elsewhere meanwhile: by Antigravity,
+        // or by hand.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+        }
+    }
+
+    private var path: String { AntigravityConfig.displayPath }
+    private let restart = "Antigravity reads the file only when it starts, so restart it; the server then shows under Plugins › Installed › MCP Servers."
+
+    private var addTitle: String {
+        switch state {
+        case .added: return "Added"
+        case .elsewhere: return "Update"
+        case .missing, .unreadable: return "Add"
+        }
+    }
+
+    private var canAdd: Bool {
+        switch state {
+        case .missing, .elsewhere: return true
+        case .added, .unreadable: return false
+        }
+    }
+
+    private var message: String {
+        if case .failed(let reason) = lastAction {
+            return "Couldn't write \(path): \(reason). Copy the entry and paste it in yourself."
+        }
+        switch state {
+        case .unreadable(let failure):
+            return "\(path) \(failure), so Rex Boing Remote leaves it as it is. Copy the entry and paste it in yourself."
+        case .added:
+            return lastAction == .added
+                ? "Added to \(path). Restart Antigravity to pick it up; it then shows under Plugins › Installed › MCP Servers."
+                : "Already in \(path). If Antigravity doesn't list \(server.name) under Plugins › Installed › MCP Servers, restart it."
+        case _ where lastAction == .copied:
+            return "Copied. Paste it into \(path), inside mcpServers if other servers are there. \(restart)"
+        case .elsewhere(let command):
+            return "\(path) has \(server.name) running \(command). Update points it at this copy and keeps everything else in the file."
+        case .missing:
+            return "Antigravity has no command for this. Add puts the entry in \(path) and keeps everything else there; or copy it in yourself. \(restart)"
+        }
+    }
+
+    private func refresh() {
+        state = AntigravityConfig.state(of: server)
+    }
+
+    private func add() {
+        do {
+            try AntigravityConfig.add(server)
+            lastAction = .added
+        } catch {
+            lastAction = .failed("\(error)")
+        }
+        refresh()
     }
 }

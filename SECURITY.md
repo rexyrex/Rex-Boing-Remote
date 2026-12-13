@@ -11,6 +11,12 @@ meant to hold up to anyone reading the code.
 - Keeps its own files in `~/Library/Application Support/Rex Boing Remote/`:
   its SSH key pair (`id_ed25519`, mode 600), host keys pinned from pairing
   codes (`known_hosts`) and the server list.
+- Writes one file outside them, and only when you press Add under *Add to
+  Antigravity* (Settings › General › AI agents): Antigravity's list of MCP
+  servers, `~/.gemini/config/mcp_config.json`. It sets its own entry there,
+  the app's executable with `mcp`, and keeps everything else in the file
+  as it was, permissions included. Otherwise it only reads that file, while
+  Settings is open, to show whether the entry is there.
 - Connects only to the servers you add, and, while *Check for new versions*
   is on (Settings › General; on by default), once a day to GitHub's API for
   the latest release of Rex Boing Remote. That request carries the app's

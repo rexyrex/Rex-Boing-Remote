@@ -3,8 +3,9 @@
 # then runs the connection state machine against a fake ssh that drops,
 # hangs, refuses and stays down on cue, and against demo mode's recordings;
 # then the MCP layer: the stdio protocol against scripted lines, the tools'
-# schemas, payloads from the recordings and synthetic samples, and a bridge
-# reaching demo connections through the app's message port; and the update
+# schemas, payloads from the recordings and synthetic samples, adding the
+# server to a stand-in for Antigravity's file, and a bridge reaching demo
+# connections through the app's message port; and the update
 # check's version comparison and reading of GitHub's release JSON, without
 # asking GitHub anything.
 # The agents have their own tests:

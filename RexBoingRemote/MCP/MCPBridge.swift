@@ -50,6 +50,15 @@ enum MCPBridge {
         ]
     }
 
+    /// Antigravity has no command to register a server with, only a file it
+    /// reads when it starts; this is the entry for it (see AntigravityConfig).
+    static func antigravityServer(executable: String = executablePath, demo: Bool = Demo.isActive) -> AntigravityConfig.Server {
+        AntigravityConfig.Server(
+            name: demo ? "rex-boing-remote-demo" : MCPServerInfo.name,
+            command: executable,
+            args: demo ? ["mcp", "--demo"] : ["mcp"])
+    }
+
     static var usage: String {
         let exe = "\"\(executablePath)\""
         return """
@@ -69,6 +78,10 @@ enum MCPBridge {
 
         Register it with:
           \(registrationCommands().map(\.command).joined(separator: "\n  "))
+
+        Antigravity has no such command. Add this to \(AntigravityConfig.displayPath)
+        (Settings › General › AI agents can do it for you), then restart Antigravity:
+          \(antigravityServer().snippet.split(separator: "\n").joined(separator: "\n  "))
         """
     }
 

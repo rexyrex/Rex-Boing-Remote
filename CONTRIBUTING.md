@@ -11,7 +11,7 @@ read.
 |---|---|
 | `RexBoingRemote/` | The Mac app (Swift, SwiftUI and AppKit) |
 | `RexBoingRemote/Demo/` | Demo mode: made-up servers whose agents are recordings |
-| `RexBoingRemote/MCP/` | The MCP server: the `mcp` stdio bridge, the app's message port, the tools and their payloads |
+| `RexBoingRemote/MCP/` | The MCP server: the `mcp` stdio bridge, the app's message port, the tools and their payloads, and Antigravity's entry |
 | `MacAgent/` | The macOS agent: Rex Boing's samplers, headless |
 | `Shared/` | Swift shared by the app and the macOS agent: background history's rings and message |
 | `agent/` | The Linux and Windows agent (Go) |
@@ -38,8 +38,9 @@ cd agent && go vet ./... && go test ./...
 `Tools/check.sh` runs three headless checks: `connection-check` (the
 reconnection logic against a fake ssh, and demo mode), `mcp-check` (the
 MCP protocol against scripted lines, every tool's schema, payloads built from
-the recordings and from synthetic samples, naming a server, and a bridge
-reaching demo connections through the app's message port) and `update-check`
+the recordings and from synthetic samples, naming a server, adding the server
+to a stand-in for Antigravity's file, and a bridge reaching demo connections
+through the app's message port) and `update-check`
 (the update check's version comparison and its reading of GitHub's release
 JSON, without asking GitHub anything).
 

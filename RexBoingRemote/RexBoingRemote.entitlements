@@ -7,7 +7,10 @@
 	  user's ~/.ssh/config, so jump hosts, agents and hardware keys work as
 	  they do in Terminal. It connects only to the servers the user adds,
 	  and once a day to GitHub to see whether a newer release is out
-	  (App/UpdateCheck.swift; Settings › General turns it off).
+	  (App/UpdateCheck.swift; Settings › General turns it off). Outside its
+	  Application Support folder it writes only Antigravity's list of MCP
+	  servers, when the user presses Add to Antigravity
+	  (MCP/AntigravityConfig.swift).
 	-->
 	<key>com.apple.security.app-sandbox</key>
 	<false/>
