@@ -36,7 +36,7 @@ a reboot or has failed services.
 - **Works with your SSH setup.** Aliases, jump hosts, `ProxyCommand`,
   1Password and Secretive agents, hardware keys: if `ssh myserver` works in
   Terminal, it works here.
-- **Ask an AI agent.** Claude Code, Codex, Antigravity and other MCP clients
+- **Ask an AI agent.** Claude Code, Codex, Antigravity, Claude Desktop and other MCP clients
   can read what the app holds: which servers are up, their readings, top
   processes and history. Read-only, over a port local to your Mac's login
   session.
@@ -194,7 +194,13 @@ yourself:
 Then restart Antigravity, which reads the file only when it starts; the
 server shows under Plugins › Installed › MCP Servers.
 
-Any other MCP client (Claude Desktop, an IDE) takes the same executable with
+Claude Desktop works the same way, from its own file:
+`~/Library/Application Support/Claude/claude_desktop_config.json` takes the
+same entry inside `mcpServers`, and *Add to Claude Desktop* puts it there.
+Restart Claude Desktop afterwards; the server shows under Settings ›
+Developer.
+
+Any other MCP client (an IDE, say) takes the same executable with
 the argument `mcp`. The tools:
 
 | Tool | What it answers |

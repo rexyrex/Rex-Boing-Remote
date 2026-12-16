@@ -202,6 +202,22 @@ enum AntigravityConfig {
     }
 }
 
+/// Claude Desktop's MCP servers. Like Antigravity it has no command that
+/// adds one and reads a file when it starts: `claude_desktop_config.json` in
+/// its Application Support folder, whose `mcpServers` object has the same
+/// shape beside Claude Desktop's own settings. So the same entry goes in,
+/// by the same reading and writing (`AntigravityConfig.state(of:at:)` and
+/// `add(_:at:)`), and everything else in the file is kept.
+enum ClaudeDesktopConfig {
+    /// The file as Settings names it.
+    static let displayPath = "~/Library/Application Support/Claude/claude_desktop_config.json"
+
+    static var fileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json")
+    }
+}
+
 private extension JSONValue {
     var isScalar: Bool {
         switch self {

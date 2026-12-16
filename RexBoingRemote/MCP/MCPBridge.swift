@@ -52,6 +52,7 @@ enum MCPBridge {
 
     /// Antigravity has no command to register a server with, only a file it
     /// reads when it starts; this is the entry for it (see AntigravityConfig).
+    /// Claude Desktop's file takes the same entry (see ClaudeDesktopConfig).
     static func antigravityServer(executable: String = executablePath, demo: Bool = Demo.isActive) -> AntigravityConfig.Server {
         AntigravityConfig.Server(
             name: demo ? "rex-boing-remote-demo" : MCPServerInfo.name,
@@ -79,8 +80,11 @@ enum MCPBridge {
         Register it with:
           \(registrationCommands().map(\.command).joined(separator: "\n  "))
 
-        Antigravity has no such command. Add this to \(AntigravityConfig.displayPath)
-        (Settings › General › AI agents can do it for you), then restart Antigravity:
+        Antigravity and Claude Desktop have no such command. Add this to
+        \(AntigravityConfig.displayPath) for Antigravity, or to
+        \(ClaudeDesktopConfig.displayPath) for
+        Claude Desktop (Settings › General › AI agents can do either for you), then restart
+        that app:
           \(antigravityServer().snippet.split(separator: "\n").joined(separator: "\n  "))
         """
     }
