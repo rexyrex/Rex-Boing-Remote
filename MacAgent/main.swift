@@ -234,6 +234,9 @@ enum Stream {
             self.detail = detail
             self.interval = interval
             self.count = count
+            // Nothing in a stream reads the sampler's usage ledger (see
+            // BackgroundServer), and a session can last for days.
+            sampler.recordsUsageLedger = false
         }
     }
 

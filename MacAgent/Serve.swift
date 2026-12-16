@@ -270,6 +270,10 @@ final class BackgroundServer: @unchecked Sendable {
         rings.setKeepDays(Background.keepDays)
         // Before the first tick, so no queue is reading it yet.
         sampler.backgroundProcessInterval = Background.processEvery
+        // The rings below are this agent's history. The sampler's own usage
+        // ledger is Rex Boing's, nothing here reads it, and left on it held
+        // a day of per-minute buckets: 31 MB of a 54 MB heap.
+        sampler.recordsUsageLedger = false
     }
 
     static func run(interval requested: Double) -> Never {
