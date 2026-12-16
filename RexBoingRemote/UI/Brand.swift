@@ -61,7 +61,7 @@ struct RemoteCharacter: View {
     @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
-        Image(nsImage: CharacterIcon.image(for: character))
+        Image(nsImage: isLive ? CharacterIcon.image(for: character) : CharacterIcon.sleeping)
             .renderingMode(.template)
             .resizable()
             .interpolation(.high)

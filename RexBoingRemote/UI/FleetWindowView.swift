@@ -228,10 +228,14 @@ private struct FleetMascot: View {
 
     var body: some View {
         let live = fleet.liveCount > 0
-        RexMascot(
-            visualizer: settings.fleetCharacter, load: fleet.busiestLoad,
-            animated: settings.animate && live && isVisible,
-            color: live ? Brand.violet : Color.secondary)
+        if !live && !fleet.connections.isEmpty {
+            RemoteCharacter(character: settings.fleetCharacter, isLive: false)
+        } else {
+            RexMascot(
+                visualizer: settings.fleetCharacter, load: fleet.busiestLoad,
+                animated: settings.animate && live && isVisible,
+                color: live ? Brand.violet : Color.secondary)
+        }
     }
 }
 
@@ -243,11 +247,13 @@ private struct ServerMascot: View {
     var isVisible: Bool
 
     var body: some View {
-        let live = connection.state == .live
-        RexMascot(
-            visualizer: character, load: connection.snapshot?.cpu.total ?? 0,
-            animated: settings.animate && live && isVisible,
-            color: live ? Brand.violet : Color.secondary)
+        if connection.state == .live {
+            RexMascot(
+                visualizer: character, load: connection.snapshot?.cpu.total ?? 0,
+                animated: settings.animate && isVisible, color: Brand.violet)
+        } else {
+            RemoteCharacter(character: character, isLive: false)
+        }
     }
 }
 

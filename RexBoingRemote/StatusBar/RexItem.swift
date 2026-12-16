@@ -48,7 +48,21 @@ final class RexItem: NSObject {
     /// Eased towards frame by frame while the rex moves; a still one is
     /// redrawn for it at once, its colour being all that shows the load.
     var load: Double = 0 { didSet { if oldValue != load, !shouldAnimate { retune() } } }
-    var isAsleep = false { didSet { if oldValue != isAsleep { refreshReadout(); retune() } } }
+    var availability: ConnectionPose.State = .live {
+        didSet {
+            guard oldValue != availability else { return }
+            cancelTransition()
+            refreshReadout()
+            retune()
+            guard animate, !reduceMotion, isSeen, let visualLayer else { return }
+            if availability == .live { present() }
+            if availability != .offline || oldValue == .live {
+                ConnectionPose.transition(from: oldValue, to: availability, layer: connectionLayer,
+                                          visual: visualLayer, neutral: neutralInk, liveInk: rampedColor)
+            }
+        }
+    }
+    private var isAsleep: Bool { availability != .live }
     var animate = true { didSet { if oldValue != animate { retune() } } }
     /// Where a live rex's colour starts: green, or the menu bar's own colour
     /// as it was before the rex turned green.
@@ -70,6 +84,7 @@ final class RexItem: NSObject {
     private var displayLink: CADisplayLink?
     private var rootLayer: CALayer?
     private var visualLayer: CALayer?
+    private let connectionLayer = CALayer()
     private var layout = SignalBadge.layout(cells: [])
     private var clock: Double = 0
     private var smoothedLoad: Double = 0
@@ -192,6 +207,7 @@ final class RexItem: NSObject {
             layer.delegate = canvas
             layer.autoresizingMask = [.layerMaxXMargin, .layerMinYMargin, .layerMaxYMargin]
             root.addSublayer(layer)
+            root.addSublayer(connectionLayer)
             visualLayer = layer
             return layer
         }()
@@ -202,7 +218,12 @@ final class RexItem: NSObject {
         root.contents = image
         visual.frame = layout.visual
         visual.contentsScale = scale
-        visual.opacity = inkAlpha
+        visual.opacity = isAsleep ? 0 : inkAlpha
+        connectionLayer.frame = CGRect(origin: layout.visual.origin, size: CGSize(
+            width: layout.visual.width + SignalBadge.width, height: layout.visual.height))
+        connectionLayer.contentsScale = scale
+        connectionLayer.contents = isAsleep ? ConnectionPose.image(scale: scale, color: neutralInk) : nil
+        connectionLayer.opacity = isAsleep ? inkAlpha : 0
         CATransaction.commit()
         // A moving rex is redrawn by its next frame anyway.
         if !shouldAnimate { present() }
@@ -210,15 +231,22 @@ final class RexItem: NSObject {
 
     /// Re-resolves colours after the menu bar switched appearance.
     func appearanceChanged() {
+        cancelTransition()
         refreshReadout()
     }
 
+    private func cancelTransition() {
+        connectionLayer.removeAnimation(forKey: ConnectionPose.key)
+        connectionLayer.removeAnimation(forKey: "wake")
+        visualLayer?.removeAnimation(forKey: "wake")
+    }
+
     private func present() {
-        guard let visualLayer else { return }
+        guard !isAsleep, let visualLayer else { return }
         canvas.visual = character
         canvas.time = shouldAnimate ? clock : Visualizer.restingTime
         canvas.load = smoothedLoad
-        canvas.color = isAsleep ? neutralInk : rampedColor
+        canvas.color = rampedColor
         visualLayer.setNeedsDisplay()
     }
 
@@ -258,6 +286,7 @@ final class RexItem: NSObject {
     }
 
     private func retune() {
+        if !isSeen || !animate || reduceMotion { cancelTransition() }
         guard let link = displayLink else { return }
         guard shouldAnimate else {
             link.isPaused = true

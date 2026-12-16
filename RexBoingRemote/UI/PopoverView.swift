@@ -153,6 +153,15 @@ struct HeaderWash: View {
 @MainActor
 enum CharacterIcon {
     private static var cache: [Visualizer: NSImage] = [:]
+    static let sleeping: NSImage = {
+        let image = NSImage(size: Visualizer.canvasSize, flipped: false) { _ in
+            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+            ConnectionPose.draw(in: cg, ink: NSColor.black.cgColor, awake: 0, spring: 0)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
 
     static func image(for visual: Visualizer) -> NSImage {
         if let cached = cache[visual] { return cached }

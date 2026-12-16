@@ -126,7 +126,12 @@ final class StatusController: NSObject, NSPopoverDelegate {
         fleetItem.animate = settings.animate
         fleetItem.color = settings.rexColor
         fleetItem.load = fleet.busiestLoad
-        fleetItem.isAsleep = total > 0 && live == 0
+        if total > 0 && live == 0 {
+            let trying = fleet.connections.values.contains { $0.state == .connecting }
+            fleetItem.availability = trying ? .connecting : .offline
+        } else {
+            fleetItem.availability = .live
+        }
         fleetItem.readout = settings.showFleetReadout && total > 0
             ? Self.fleetReadout(live: live, total: total, load: fleet.busiestLoad, needsAttention: fleet.needsAttention)
             : nil
@@ -158,7 +163,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
             item.animate = settings.animate
             item.color = settings.rexColor
             item.load = isLive ? snapshot?.cpu.total ?? 0 : 0
-            item.isAsleep = !isLive
+            item.availability = isLive ? .live : (connection?.state == .connecting ? .connecting : .offline)
             item.readout = Self.readout(for: server, snapshot: isLive ? snapshot : nil, unit: settings.temperatureUnit)
             item.toolTip = "\(server.name) — \(Self.stateText(connection?.state ?? .idle))"
         }

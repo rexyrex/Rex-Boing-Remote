@@ -119,8 +119,11 @@ Windows (Settings › System › Optional features).
   the signal mark beside each rex in the menu bar — and every dashboard is
   headed by a banner naming the machine it is reading and how it gets there,
   so it is never mistaken for Rex Boing's view of this Mac.
-- A server that drops off falls asleep in the menu bar, and its row says why
-  and when the next try is. *Retry Now* skips the wait.
+- When a server drops offline, its rex curls up and turns grey. The signal
+  arcs pulse once on each connection attempt. The rex springs awake when
+  readings return. With Reduce Motion on, the poses change without the bounce.
+  The server row shows why it disconnected and when the next try is.
+  *Retry Now* skips the wait.
 
 ## History while your Mac is away
 
