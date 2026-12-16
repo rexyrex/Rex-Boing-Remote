@@ -125,6 +125,8 @@ enum MCPBridge {
     /// Lines longer than this are not messages anyone sends; they are
     /// dropped rather than buffered without end.
     static let maximumLine = 4 << 20
+    /// An emptied buffer that had grown past this is let go.
+    static let keptBuffer = 256 * 1024
 
     private static func serve(relay: Relay) -> Int32 {
         let output = LineWriter()
@@ -139,6 +141,7 @@ enum MCPBridge {
             if count < 0, errno == EINTR { continue }
             if count <= 0 { break }
             buffer.append(contentsOf: chunk[0..<count])
+            let held = buffer.count
             while let newline = buffer.firstIndex(of: 0x0A) {
                 let line = Data(buffer[buffer.startIndex..<newline])
                 buffer.removeSubrange(buffer.startIndex...newline)
@@ -146,8 +149,16 @@ enum MCPBridge {
                     discarding = false
                     continue
                 }
-                session.handle(line: line)
+                // A pool for each message: this loop runs for the agent
+                // session's whole life with no run loop to drain one, and
+                // what Foundation autoreleased while a message was parsed
+                // and answered stayed until the session ended, about 2.6 KB
+                // a message.
+                autoreleasepool { session.handle(line: line) }
             }
+            // One long message grew the buffer; emptied, it is given back
+            // rather than held at that size for the rest of the session.
+            if buffer.isEmpty, held > keptBuffer { buffer = Data() }
             if buffer.count > maximumLine {
                 buffer.removeAll()
                 if !discarding { session.handle(line: Data("{".utf8)) }  // answered as not valid JSON

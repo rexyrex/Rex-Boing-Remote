@@ -249,11 +249,19 @@ enum Stream {
 
         // Requests from the app; end of file means the session is over.
         Thread.detachNewThread {
+            // Parsed in a pool of its own: this thread lasts as long as the
+            // session and has no run loop to drain one, so what
+            // JSONSerialization autoreleased stayed until the app hung up.
+            func parse(_ line: String) -> (want: String?, interval: Double?)? {
+                autoreleasepool {
+                    guard let data = line.data(using: .utf8),
+                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                    return (object["want"] as? String,
+                            object["interval"] as? Double ?? (object["interval"] as? Int).map(Double.init))
+                }
+            }
             while let line = readLine(strippingNewline: true) {
-                guard let data = line.data(using: .utf8),
-                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                let want = object["want"] as? String
-                let interval = object["interval"] as? Double ?? (object["interval"] as? Int).map(Double.init)
+                guard let (want, interval) = parse(line) else { continue }
                 queue.async {
                     switch want {
                     case "full":

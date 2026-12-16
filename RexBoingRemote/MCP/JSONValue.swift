@@ -79,10 +79,16 @@ extension JSONValue {
     struct ParseError: Error {}
 
     static func parse(_ data: Data) throws -> JSONValue {
-        guard let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            throw ParseError()
+        // In a pool of its own: JSONSerialization autoreleases the strings,
+        // dictionaries and numbers it builds, and the bridge's reading loop
+        // has no run loop to drain them, so it kept every one for as long as
+        // the agent's session lasted.
+        try autoreleasepool {
+            guard let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                throw ParseError()
+            }
+            return JSONValue(foundation: object)
         }
-        return JSONValue(foundation: object)
     }
 
     static func parse(_ text: String) throws -> JSONValue {
