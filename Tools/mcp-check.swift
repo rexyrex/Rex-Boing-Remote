@@ -73,6 +73,13 @@ struct MCPCheck {
         check(exchange(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).isEmpty, "notifications/initialized gets no answer")
         check(exchange(#"{"jsonrpc":"2.0","method":"notifications/whatever","params":{}}"#).isEmpty, "nor does an unknown notification")
         check(request(3, "ping")?["result"] == [:], "ping answers {}")
+        check(exchange(#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#).first?["error"]?["code"] == .int(JSONRPC.invalidRequest)
+              && exchange(#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#).first?["error"]?["code"] == .int(JSONRPC.invalidRequest)
+              && exchange(#"{"jsonrpc":"2.0","id":[3],"method":"ping"}"#).first?["error"]?["code"] == .int(JSONRPC.invalidRequest),
+              "a request id that is true, an object or a list is refused as an invalid request")
+        check(exchange(#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#).first?["result"] == [:]
+              && exchange(#"{"jsonrpc":"2.0","id":7.0,"method":"ping"}"#).first?["result"] == [:],
+              "a string id and a whole number written with a decimal point are answered")
         reply = request(4, "tools/list")
         let listed = reply?["result"]?["tools"]?.arrayValue ?? []
         check(listed.count == MCPTools.all.count && listed.count == 5, "tools/list gives the \(listed.count) tools without the app")

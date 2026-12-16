@@ -171,6 +171,16 @@ final class MCPSession: @unchecked Sendable {
             notification(method, params: params)
             return
         }
+        // JSON-RPC allows a string or a number; an id of any other kind
+        // (true, a list, an object) is not one a client could match an
+        // answer to.
+        switch id {
+        case .string, .int: break
+        case .double(let value) where value.rounded() == value: break
+        default:
+            send(JSONRPC.error(id: .null, code: JSONRPC.invalidRequest, message: "A request id must be a string or an integer."))
+            return
+        }
 
         // Revisions from 2026-07-28 name their version on every request; a
         // request without one is from a client that opened with initialize.
