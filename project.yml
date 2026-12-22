@@ -92,6 +92,7 @@ targets:
       - package: RexBoingKit
         product: RexBoingKit
       - sdk: IOKit.framework
+      - sdk: libz.tbd
 
 schemes:
   RexBoingRemote:

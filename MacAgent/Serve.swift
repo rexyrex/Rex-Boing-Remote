@@ -1,5 +1,6 @@
 import Foundation
 import RexBoingKit
+import zlib
 
 // Background mode (PROTOCOL.md, "Background history"): `serve` samples on
 // its own, keeps HistoryRings, saves them to the install directory, and
@@ -13,10 +14,9 @@ enum Background {
     /// each one measuring fifteen seconds covers the hour at a third of the
     /// scans the sampler's own six-second default would take.
     static let processEvery: TimeInterval = 15
-    static let saveEvery: TimeInterval = 10 * 60
-    /// A retention longer than a week makes a file of several megabytes,
-    /// written less often.
-    static let saveLongEvery: TimeInterval = 30 * 60
+    static let saveEvery: TimeInterval = 60 * 60
+    /// A retention longer than a week makes a larger file, written less often.
+    static let saveLongEvery: TimeInterval = 3 * 60 * 60
     static let longSaveAfter = 7
     static let maxLine = 1 << 20
     /// Bounds the answer to an export request: local only, everything kept.
@@ -59,6 +59,70 @@ enum Background {
             return false
         }
         return true
+    }
+
+    /// Reads `historyFile`, transparently gunzipping files written with gzip
+    /// while still accepting legacy uncompressed JSON.
+    static func loadHistoryFile() -> Data? {
+        guard let raw = FileManager.default.contents(atPath: historyFile) else { return nil }
+        return gunzipIfNeeded(raw)
+    }
+
+    static func gzip(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        var stream = z_stream()
+        guard deflateInit2_(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY,
+                            ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { deflateEnd(&stream) }
+        var out = Data()
+        out.reserveCapacity(max(256, data.count / 4))
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        let ok: Bool = data.withUnsafeBytes { input in
+            guard let base = input.bindMemory(to: Bytef.self).baseAddress else { return false }
+            stream.next_in = UnsafeMutablePointer(mutating: base)
+            stream.avail_in = uInt(data.count)
+            while true {
+                let status: Int32 = chunk.withUnsafeMutableBufferPointer { buf in
+                    stream.next_out = buf.baseAddress
+                    stream.avail_out = uInt(buf.count)
+                    let rc = deflate(&stream, Z_FINISH)
+                    let produced = buf.count - Int(stream.avail_out)
+                    if produced > 0 { out.append(buf.baseAddress!, count: produced) }
+                    return rc
+                }
+                if status == Z_STREAM_END { return true }
+                if status != Z_OK { return false }
+            }
+        }
+        return ok ? out : nil
+    }
+
+    static func gunzipIfNeeded(_ data: Data) -> Data? {
+        guard data.count >= 2, data[data.startIndex] == 0x1F, data[data.startIndex + 1] == 0x8B else { return data }
+        var stream = z_stream()
+        guard inflateInit2_(&stream, MAX_WBITS + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        let ok: Bool = data.withUnsafeBytes { input in
+            guard let base = input.bindMemory(to: Bytef.self).baseAddress else { return false }
+            stream.next_in = UnsafeMutablePointer(mutating: base)
+            stream.avail_in = uInt(data.count)
+            while true {
+                let status: Int32 = chunk.withUnsafeMutableBufferPointer { buf in
+                    stream.next_out = buf.baseAddress
+                    stream.avail_out = uInt(buf.count)
+                    let rc = inflate(&stream, Z_NO_FLUSH)
+                    let produced = buf.count - Int(stream.avail_out)
+                    if produced > 0 { out.append(buf.baseAddress!, count: produced) }
+                    return rc
+                }
+                if out.count > maxExport { return false }
+                if status == Z_STREAM_END { return true }
+                if status != Z_OK { return false }
+            }
+        }
+        return ok ? out : nil
     }
 
     /// <install dir>/run/serve.sock, or, when a long home directory makes
@@ -328,8 +392,9 @@ final class BackgroundServer: @unchecked Sendable {
     }
 
     func load() {
-        guard let data = FileManager.default.contents(atPath: Background.historyFile) else { return }
-        if let wire = try? JSONDecoder().decode(WireHistory.self, from: data), wire.type == "history" {
+        guard FileManager.default.fileExists(atPath: Background.historyFile) else { return }
+        if let data = Background.loadHistoryFile(),
+           let wire = try? JSONDecoder().decode(WireHistory.self, from: data), wire.type == "history" {
             rings.load(wire)
         } else {
             emit(Data("rex-boing-agent: ignoring an unreadable \(Background.historyFile)\n".utf8), to: .standardError)
@@ -394,10 +459,12 @@ final class BackgroundServer: @unchecked Sendable {
         }
     }
 
-    /// Writes the rings through a temporary file, so a crash or a power cut
-    /// leaves the old file or the new one, never half of one.
+    /// Writes the rings (gzip-compressed) through a temporary file, so a crash
+    /// or a power cut leaves the old file or the new one, never half of one.
     func save() {
-        _ = Background.writeAtomically(rings.exported(), to: Background.historyFile)
+        let raw = rings.exported()
+        let payload = Background.gzip(raw) ?? raw
+        _ = Background.writeAtomically(payload, to: Background.historyFile)
     }
 
     func acceptLoop() {

@@ -527,10 +527,14 @@ func cmdHistory(args []string, now time.Time, stdout, stderr io.Writer) int {
 	data, err := serve.Export(dir, 10*time.Second)
 	if err != nil {
 		file := filepath.Join(dir, serve.HistoryFile)
-		saved, ferr := os.ReadFile(file)
+		saved, ferr := serve.ReadHistoryFile(file)
 		if ferr != nil {
-			fmt.Fprintln(stderr, "rex-boing-agent: no history is kept on this machine. Turn on Keep history in "+
-				"Rex Boing Remote › Settings › Servers, and the background agent records from then on.")
+			if errors.Is(ferr, os.ErrNotExist) {
+				fmt.Fprintln(stderr, "rex-boing-agent: no history is kept on this machine. Turn on Keep history in "+
+					"Rex Boing Remote › Settings › Servers, and the background agent records from then on.")
+			} else {
+				fmt.Fprintf(stderr, "rex-boing-agent: the history cannot be read: %v\n", ferr)
+			}
 			return 1
 		}
 		when := ""

@@ -412,14 +412,16 @@ into the rings the history message describes. It:
   usage, or, after `retention --days N` (N from 3 to 30), N days of all
   three. The setting is `history-settings.json` (`{"keepDays":N}`, mode 0600)
   in the install directory; there is no file for the default. A shorter
-  retention drops what is older at once. Kept on disk, history takes about
-  0.7 MB a day (5 MB for 7 days, 22 MB for 30), and as much again in memory;
-* saves them to `history.json` in the install directory, through a temporary
-  file and a rename, every 10 minutes (every 30 minutes when it keeps more
-  than 7 days, since the whole file is rewritten) and when it stops (SIGTERM,
-  Ctrl-C, or a `stop` request; the Go agent also on SIGHUP, unless started
-  under nohup), and loads them when it starts, so history survives restarts
-  and reboots. The file is the export, mode 0600;
+  retention drops what is older at once. In memory, history takes about
+  0.7 MB a day (5 MB for 7 days, 22 MB for 30); on disk, compressed, about a
+  sixth of that;
+* saves them (gzip-compressed) to `history.json` in the install directory,
+  through a temporary file and a rename, every hour (every 3 hours when it
+  keeps more than 7 days, since the whole file is rewritten) and when it stops
+  (SIGTERM, Ctrl-C, or a `stop` request; the Go agent also on SIGHUP, unless
+  started under nohup), and loads them when it starts (accepting both
+  gzip-compressed and legacy plain JSON files), so history survives restarts
+  and reboots. The file is mode 0600;
 * answers on a local endpoint only, never a TCP port:
   * Linux and macOS: the Unix socket `<install dir>/run/serve.sock`, mode
     0600, in a directory of mode 0700 owned by the user. Connections from

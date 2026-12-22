@@ -156,7 +156,7 @@ const (
 	// vitals and 24 hours of process records, as much as the app shows.
 	DefaultKeepDays = 2
 	// MaxKeepDays bounds a setting (PROTOCOL.md, "Background history"):
-	// a month is about 22 MB on disk, rewritten whole on every save.
+	// a month is about 22 MB, compressed and rewritten whole on every save.
 	MaxKeepDays = 30
 )
 

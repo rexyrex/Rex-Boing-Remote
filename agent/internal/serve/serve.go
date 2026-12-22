@@ -7,6 +7,8 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,10 +35,9 @@ const (
 	ProcessEvery = 15 * time.Second
 	// SaveEvery is how often the rings are written to disk while running;
 	// they are also written when serve stops. A retention longer than
-	// longSaveAfter days makes a file of several megabytes, written
-	// SaveLongEvery instead.
-	SaveEvery     = 10 * time.Minute
-	SaveLongEvery = 30 * time.Minute
+	// longSaveAfter days makes a larger file, written SaveLongEvery instead.
+	SaveEvery     = 60 * time.Minute
+	SaveLongEvery = 3 * time.Hour
 	longSaveAfter = 7
 	// HistoryFile is the rings' file in the install directory.
 	HistoryFile = "history.json"
@@ -154,10 +155,12 @@ func Run(ctx context.Context, c collect.Collector, opts Options) error {
 	}
 	s.status.Started = s.rec.Started
 	s.rec.SetKeepDays(LoadSettings(opts.Dir).KeepDays, time.Now().UnixMilli())
-	if data, err := os.ReadFile(s.file); err == nil {
+	if data, err := ReadHistoryFile(s.file); err == nil {
 		if err := s.rec.Load(data, time.Now()); err != nil {
 			fmt.Fprintf(log, "rex-boing-agent: ignoring %s: %v\n", s.file, err)
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(log, "rex-boing-agent: ignoring %s: %v\n", s.file, err)
 	}
 	fmt.Fprintf(log, "rex-boing-agent: keeping %d days of history, sampling every %gs, on %s\n",
 		s.rec.Retention().Days, interval, l.Address())
@@ -267,13 +270,45 @@ func (t *tableScans) take(p *wire.Processes, resync bool, now time.Time) *wire.P
 	return p
 }
 
-// save writes everything kept, through a temporary file.
+// ReadHistoryFile reads a saved history file, transparently decompressing
+// gzip-encoded files while still accepting legacy uncompressed JSON.
+func ReadHistoryFile(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		out, err := io.ReadAll(io.LimitReader(gz, maxExport+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > maxExport {
+			return nil, errors.New("history file exceeds maximum size")
+		}
+		return out, nil
+	}
+	return raw, nil
+}
+
+// save writes everything kept, gzip-compressed, through a temporary file.
 func (s *server) save() error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	data := s.rec.Export()
 	s.mu.Unlock()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(data); err == nil {
+		if err := gz.Close(); err == nil {
+			data = buf.Bytes()
+		}
+	}
 	return writeFile(s.file, data)
 }
 

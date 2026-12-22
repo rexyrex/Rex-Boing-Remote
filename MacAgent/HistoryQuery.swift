@@ -55,7 +55,7 @@ enum HistoryCommand {
 
         var data = Background.export()
         if data == nil {
-            guard let saved = FileManager.default.contents(atPath: Background.historyFile) else {
+            guard FileManager.default.fileExists(atPath: Background.historyFile) else {
                 return fail("no history is kept on this machine. Turn on Keep history in Rex Boing Remote › Settings › Servers, "
                     + "and the background agent records from then on.", status: 1)
             }
@@ -64,7 +64,7 @@ enum HistoryCommand {
                 when = " at " + format(modified, "EEE MMM d HH:mm", zone)
             }
             emit(Data("rex-boing-agent: the background agent is not running; this is what it last saved\(when).\n".utf8), to: .standardError)
-            data = saved
+            data = Background.loadHistoryFile()
         }
         guard let data, let range = HistoryRange(data, from: ms(start), to: ms(end)) else {
             return fail("the history cannot be read", status: 1)

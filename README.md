@@ -149,9 +149,9 @@ setting off removes the service and the history it kept.
 
 **Keep on the server** (below the switch) keeps 7, 14 or 30 days instead:
 the vitals, and for every quarter hour what each process used, CPU, memory,
-disk and GPU. That takes about 0.7 MB a day on the server. The History card
-still shows the last 48 hours; for the rest, ask the server, or have an AI
-agent with SSH access ask it:
+disk and GPU. That takes about 0.7 MB of memory a day on the server, and a
+sixth of that on disk. The History card still shows the last 48 hours; for the
+rest, ask the server, or have an AI agent with SSH access ask it:
 
 ```
 ~/.local/share/rex-boing-remote/rex-boing-agent history --at 03:00

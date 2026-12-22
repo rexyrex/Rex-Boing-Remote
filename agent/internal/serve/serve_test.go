@@ -138,6 +138,10 @@ func TestServeRoundTrip(t *testing.T) {
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Errorf("history file mode %v", fi.Mode().Perm())
 	}
+	rawSaved, err := os.ReadFile(file)
+	if err != nil || len(rawSaved) < 2 || rawSaved[0] != 0x1f || rawSaved[1] != 0x8b {
+		t.Errorf("saved history file is not gzip-compressed")
+	}
 	if History(dir, 200*time.Millisecond) != nil {
 		t.Errorf("a stopped serve still answers")
 	}
