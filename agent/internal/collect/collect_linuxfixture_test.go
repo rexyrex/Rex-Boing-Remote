@@ -1534,6 +1534,7 @@ func TestLinuxProcesses(t *testing.T) {
 // after resume looks one second after the last; the suspend check makes
 // it a resync, and RAPL counters reset by the resume give no spike.
 func TestLinuxResyncAfterSuspend(t *testing.T) {
+	linuxTNeedColons(t)
 	c, root := linuxTFixture(t, "linux-intel-hybrid")
 	slept := false
 	c.slept = func() bool { return slept }
