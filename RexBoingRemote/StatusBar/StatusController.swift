@@ -165,7 +165,8 @@ final class StatusController: NSObject, NSPopoverDelegate {
             item.load = isLive ? snapshot?.cpu.total ?? 0 : 0
             item.availability = isLive ? .live : (connection?.state == .connecting ? .connecting : .offline)
             item.readout = Self.readout(for: server, snapshot: isLive ? snapshot : nil, unit: settings.temperatureUnit)
-            item.toolTip = "\(server.name) — \(Self.stateText(connection?.state ?? .idle))"
+            item.toolTip = "\(server.name) — "
+                + (connection?.standing == .late ? "checking the connection" : Self.stateText(connection?.state ?? .idle))
         }
     }
 

@@ -109,7 +109,7 @@ private struct ServersSettings: View {
 
 private struct StateIndicator: View {
     @ObservedObject var connection: ServerConnection
-    var body: some View { StateDot(state: connection.state) }
+    var body: some View { StateDot(connection: connection) }
 }
 
 private struct ServerDetail: View {
@@ -380,7 +380,7 @@ private struct StatusRow: View {
     var body: some View {
         LabeledContent("Status") {
             HStack(spacing: 6) {
-                StateDot(state: connection.state)
+                StateDot(connection: connection)
                 Text(StatusController.stateText(connection.state))
                     .lineLimit(2)
             }

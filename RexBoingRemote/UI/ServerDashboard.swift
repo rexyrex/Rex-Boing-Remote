@@ -28,21 +28,12 @@ struct ServerDashboard: View {
         VStack(spacing: 0) {
             header
             Divider().opacity(0.5)
-            if let issue = connection.issueTitle {
-                ConnectionBanner(connection: connection, issue: issue)
-            }
-            if let snapshot = connection.snapshot {
-                content(snapshot)
-            } else {
-                VStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    Text(connection.waitingText(for: server))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+            ConnectionBannered(connection: connection) {
+                if let snapshot = connection.snapshot {
+                    content(snapshot)
+                } else {
+                    FirstConnection(server: server, connection: connection, animate: settings.animate)
                 }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onAppear { connection.refreshHistory() }
@@ -56,54 +47,62 @@ struct ServerDashboard: View {
         return ScrollView {
             VStack(spacing: Metrics.sectionSpacing) {
                 ServerBanner(server: server, connection: connection)
+                    .entrance(0)
 
                 HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
                     CPUCard(snapshot: snapshot, history: history, unit: unit)
                     GPUCard(snapshot: snapshot, history: history, unit: unit)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                .entrance(1)
 
                 HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
                     MemoryCard(snapshot: snapshot, history: history)
                     ThermalCard(snapshot: snapshot, history: history, unit: unit)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                .entrance(2)
 
                 HistoryCard(connection: connection, unit: unit, keepsHistory: server.keepHistory ?? false,
                             isWindows: server.isWindows, openSettings: openSettings)
+                    .entrance(3)
 
-                if snapshot.extras.pressure != nil || snapshot.extras.system != nil {
-                    HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
-                        if let pressure = snapshot.extras.pressure {
-                            PressureCard(pressure: pressure)
+                Group {
+                    if snapshot.extras.pressure != nil || snapshot.extras.system != nil {
+                        HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
+                            if let pressure = snapshot.extras.pressure {
+                                PressureCard(pressure: pressure)
+                            }
+                            SystemCard(snapshot: snapshot, hello: connection.hello)
                         }
-                        SystemCard(snapshot: snapshot, hello: connection.hello)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if snapshot.extras.gpus.count > 1 || snapshot.extras.gpus.contains(where: { ($0.engines?.count ?? 0) > 2 || $0.celsius != nil || $0.fanPercent != nil }) {
+                        GPUDetailCard(gpus: snapshot.extras.gpus, unit: unit)
+                    }
+
+                    ProcessesCard(usage: nil, snapshot: snapshot, rowCount: 8)
+                    PowerCard(snapshot: snapshot, history: history, unit: unit)
+
+                    HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
+                        NetworkCard(snapshot: snapshot, history: history)
+                        StorageCard(snapshot: snapshot, history: history)
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                }
 
-                if snapshot.extras.gpus.count > 1 || snapshot.extras.gpus.contains(where: { ($0.engines?.count ?? 0) > 2 || $0.celsius != nil || $0.fanPercent != nil }) {
-                    GPUDetailCard(gpus: snapshot.extras.gpus, unit: unit)
-                }
+                    if snapshot.extras.volumes.count > 1 {
+                        VolumesCard(volumes: snapshot.extras.volumes)
+                    }
 
-                ProcessesCard(usage: nil, snapshot: snapshot, rowCount: 8)
-                PowerCard(snapshot: snapshot, history: history, unit: unit)
-
-                HStack(alignment: .top, spacing: Metrics.sectionSpacing) {
-                    NetworkCard(snapshot: snapshot, history: history)
-                    StorageCard(snapshot: snapshot, history: history)
+                    if !connection.notices.isEmpty {
+                        NoticesCard(notices: connection.notices)
+                    }
                 }
-                .fixedSize(horizontal: false, vertical: true)
-
-                if snapshot.extras.volumes.count > 1 {
-                    VolumesCard(volumes: snapshot.extras.volumes)
-                }
-
-                if !connection.notices.isEmpty {
-                    NoticesCard(notices: connection.notices)
-                }
+                .entrance(4)
             }
             .padding(11)
+            .overlayScrollers()
         }
     }
 
@@ -117,14 +116,14 @@ struct ServerDashboard: View {
             .help("All servers")
             .accessibilityLabel("All servers")
 
-            RemoteCharacter(character: server.character, isLive: connection.state == .live)
+            ServerMascot(character: server.character, connection: connection, settings: settings)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(server.name)
                         .font(.system(size: 16, weight: .bold, design: .rounded))
                         .lineLimit(1)
-                    StateDot(state: connection.state)
+                    StateDot(connection: connection)
                 }
                 Text(subtitle)
                     .font(.system(size: 10))
@@ -156,90 +155,4 @@ struct ServerDashboard: View {
     }
 
     private var subtitle: String { connection.hostLine(for: server) }
-}
-
-struct StateDot: View {
-    var state: ServerConnection.State
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 7, height: 7)
-            .accessibilityLabel(label)
-    }
-
-    private var color: Color {
-        switch state {
-        case .live: return Palette.calm
-        case .connecting, .waiting: return Palette.elevated
-        case .attention: return Palette.critical
-        case .idle: return .secondary
-        }
-    }
-
-    private var label: String {
-        switch state {
-        case .live: return "Live"
-        case .connecting: return "Connecting"
-        case .waiting: return "Reconnecting"
-        case .attention: return "Needs attention"
-        case .idle: return "Paused"
-        }
-    }
-}
-
-/// Shown above the cards while the stream is down: what happened, when the
-/// next try is, and the one button that helps.
-struct ConnectionBanner: View {
-    @ObservedObject var connection: ServerConnection
-    var issue: String
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: icon)
-                    .foregroundStyle(tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(issue).font(.system(size: 11, weight: .semibold))
-                    Text(detail(now: context.date))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 6)
-                Button("Retry Now") { connection.retryNow() }
-                    .controlSize(.small)
-            }
-            .padding(10)
-            .background(tint.opacity(0.08))
-        }
-    }
-
-    private var tint: Color {
-        if case .attention = connection.state { return Palette.critical }
-        return Palette.elevated
-    }
-
-    private var icon: String {
-        if case .attention = connection.state { return "exclamationmark.triangle.fill" }
-        return "arrow.triangle.2.circlepath"
-    }
-
-    private func detail(now: Date) -> String {
-        var text = ""
-        switch connection.state {
-        case .waiting(let until, _):
-            text = "Retrying in \(max(0, Int(until.timeIntervalSince(now).rounded()))) s."
-        case .attention(let issue):
-            text = issue.explanation(for: connection.server)
-        case .connecting:
-            text = "Connecting…"
-        default:
-            break
-        }
-        if let last = connection.lastSampleAt {
-            text += " Last reading \(Format.duration(now.timeIntervalSince(last))) ago."
-        }
-        return text
-    }
 }

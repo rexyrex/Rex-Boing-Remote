@@ -16,22 +16,30 @@ struct PopoverView: View {
     var maxHeight: CGFloat = 760
     /// Watched for the band a newer release adds under the header.
     @ObservedObject var updates = UpdateCheck.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var height: CGFloat {
         if navigation.selected != nil { return maxHeight }
         let notice = updates.available == nil ? 0 : UpdateNotice.height
         if store.servers.isEmpty { return min(maxHeight, 380 + notice) }
-        return min(maxHeight, 64 + 30 + CGFloat(store.servers.count) * 53 + 16 + notice)
+        // The header, the column titles and the margins, and the rows.
+        return min(maxHeight, 86 + CGFloat(store.servers.count) * FleetList.rowHeight + notice)
     }
 
     var body: some View {
         content
-            .frame(width: Metrics.dashboardWidth, height: height)
-            .animation(.easeInOut(duration: 0.2), value: height)
+            .animation(reduceMotion ? nil : Motion.passage, value: navigation.selected)
+            .frame(width: Metrics.dashboardWidth, height: height, alignment: .top)
+            // The popover animates its own size. On the way it is taller or
+            // shorter than the content, which keeps to its top.
+            .frame(maxHeight: .infinity, alignment: .top)
+            .clipped()
     }
 
+    /// A server lies to the right of the list it is opened from: it comes in
+    /// from there and goes back there, the list giving way a little.
     private var content: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .top) {
             if let id = navigation.selected, let server = store.server(id), let connection = fleet.connection(id) {
                 ServerDashboard(
                     server: server, connection: connection, settings: settings,
@@ -39,17 +47,25 @@ struct PopoverView: View {
                     openSettings: actions.openSettings,
                     openWindow: actions.openWindow)
                     .id(id)
+                    .transition(.offset(x: 90).combined(with: .opacity))
             } else {
-                header
-                Divider().opacity(0.5)
-                // A newer release, when there is one; otherwise nothing.
-                UpdateNotice()
-                if store.servers.isEmpty {
-                    EmptyFleet(addServer: actions.addServer)
-                } else {
-                    FleetList(fleet: fleet, store: store, settings: settings) { id in
-                        navigation.selected = id
-                    }
+                list
+                    .transition(.offset(x: -60).combined(with: .opacity))
+            }
+        }
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            header
+            Divider().opacity(0.5)
+            // A newer release, when there is one; otherwise nothing.
+            UpdateNotice()
+            if store.servers.isEmpty {
+                EmptyFleet(addServer: actions.addServer)
+            } else {
+                FleetList(fleet: fleet, store: store, settings: settings) { id in
+                    navigation.selected = id
                 }
             }
         }
@@ -57,7 +73,7 @@ struct PopoverView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            RemoteCharacter(character: settings.fleetCharacter, isLive: true)
+            FleetMascot(fleet: fleet, settings: settings)
             VStack(alignment: .leading, spacing: 1) {
                 RemoteWordmark()
                 PopoverSummary(fleet: fleet, total: store.servers.count)
@@ -121,7 +137,7 @@ struct EmptyFleet: View {
     var body: some View {
         VStack(spacing: 14) {
             Spacer()
-            RemoteCharacter(character: .rex, isLive: true, width: Visualizer.canvasSize.width * 2.5)
+            RexMascot(visualizer: .rex, load: 0.15, color: Brand.violet, scale: 2.5)
             Text("Watch your servers from the menu bar")
                 .font(.system(size: 15, weight: .semibold))
             Text("Linux, macOS and Windows machines, over the SSH you already use. Nothing to open on your router, nothing running as root.")

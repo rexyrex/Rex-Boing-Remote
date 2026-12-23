@@ -9,6 +9,9 @@ struct FleetList: View {
     @ObservedObject var settings: AppSettings
     var open: (Server.ID) -> Void
 
+    /// What a row takes with the space under it, for the popover's height.
+    static let rowHeight: CGFloat = 58
+
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
@@ -21,24 +24,29 @@ struct FleetList: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.tertiary)
                 .textCase(.uppercase)
-                .padding(.horizontal, 14)
+                // The rows' own insets, and the chevron's room.
+                .padding(.leading, 20)
+                .padding(.trailing, 34)
                 .padding(.top, 10)
-                .padding(.bottom, 4)
+                .padding(.bottom, 5)
 
-                ForEach(store.servers) { server in
+                ForEach(Array(store.servers.enumerated()), id: \.element.id) { index, server in
                     if let connection = fleet.connection(server.id) {
-                        FleetRow(server: server, connection: connection, unit: settings.temperatureUnit)
+                        FleetRow(server: server, connection: connection, settings: settings)
                             .contentShape(Rectangle())
                             .onTapGesture { open(server.id) }
                             // A tap gesture is invisible to VoiceOver; this is
                             // the press it performs instead.
                             .accessibilityHint("Opens this server's dashboard")
                             .accessibilityAction { open(server.id) }
-                        Divider().opacity(0.35).padding(.leading, 14)
+                            .padding(.horizontal, 9)
+                            .padding(.bottom, 6)
+                            .entrance(index)
                     }
                 }
             }
-            .padding(.bottom, 8)
+            .padding(.bottom, 4)
+            .overlayScrollers()
         }
     }
 }
@@ -46,25 +54,30 @@ struct FleetList: View {
 private struct FleetRow: View {
     var server: Server
     @ObservedObject var connection: ServerConnection
-    var unit: TemperatureUnit
+    @ObservedObject var settings: AppSettings
 
     @State private var hovering = false
+    private var unit: TemperatureUnit { settings.temperatureUnit }
 
     var body: some View {
         HStack(spacing: 8) {
             HStack(spacing: 8) {
                 RemoteCharacter(character: server.character, isLive: isLive, width: 27)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(server.name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                        if let flag { FlagChip(text: flag.text, color: flag.color) }
+                    // The name comes first: beside a long one, what needs you
+                    // is a symbol rather than a word.
+                    ViewThatFits(in: .horizontal) {
+                        nameLine(compact: false)
+                        nameLine(compact: true)
                     }
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    // The uptime only where there is room for all of it.
+                    ViewThatFits(in: .horizontal) {
+                        Text((system + uptime).joined(separator: " · "))
+                        Text(system.joined(separator: " · "))
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -84,34 +97,74 @@ private struct FleetRow: View {
                 let watts = snapshot.power.totalWatts ?? snapshot.power.gpuWatts
                 Vital(value: watts.map { Format.watts($0) } ?? "—", fraction: min(1, (watts ?? 0) / 150), color: Palette.power)
             } else {
-                Text(statusLine)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .frame(width: 58 * 5 + 32, alignment: .leading)
+                HStack(spacing: 8) {
+                    ring
+                    Text(statusLine)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .frame(width: 58 * 5 + 32, alignment: .leading)
             }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(hovering ? AnyShapeStyle(Brand.violet) : AnyShapeStyle(.quaternary))
+                .offset(x: hovering ? 1.5 : 0)
+                .accessibilityHidden(true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(hovering ? 0.05 : 0))
+        .padding(.horizontal, 11)
+        .frame(height: FleetList.rowHeight - 6)
+        .background(CardGround(
+            accent: isLive ? Brand.violet : Color.secondary, corner: Metrics.cardCorner, highlighted: hovering))
         .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.16), value: hovering)
+        .animation(Motion.settling, value: isLive)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
     }
 
     private var isLive: Bool { connection.state == .live }
 
-    private var subtitle: String {
-        var parts: [String] = []
-        if let host = connection.hello?.host {
-            if let os = [host.osName, host.osVersion].compactMap({ $0 }).joined(separator: " ").nilIfEmpty { parts.append(os) }
-        } else {
-            parts.append(server.destinationLabel)
+    @ViewBuilder private var ring: some View {
+        switch connection.state {
+        case .waiting(let until, _): RetryRing(phase: .counting(until: until), color: Palette.elevated, size: 13)
+        case .connecting: RetryRing(phase: .trying, color: Palette.elevated, size: 13)
+        case .attention:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Palette.critical)
+        case .live, .idle: EmptyView()
         }
-        if isLive, let uptime = connection.snapshot?.serverUptime {
-            parts.append("up \(Format.duration(uptime))")
+    }
+
+    private func nameLine(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(server.name)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+            StateDot(connection: connection)
+            if let flag {
+                if compact {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(flag.color)
+                        .help(flag.text)
+                        .accessibilityLabel(flag.text)
+                } else {
+                    FlagChip(text: flag.text, color: flag.color)
+                }
+            }
         }
-        return parts.joined(separator: " · ")
+    }
+
+    private var system: [String] {
+        guard let host = connection.hello?.host else { return [server.destinationLabel] }
+        return [[host.osName, host.osVersion].compactMap({ $0 }).joined(separator: " ").nilIfEmpty].compactMap { $0 }
+    }
+
+    private var uptime: [String] {
+        guard isLive, let uptime = connection.snapshot?.serverUptime else { return [] }
+        return ["up \(Format.duration(uptime))"]
     }
 
     private var flag: (text: String, color: Color)? {

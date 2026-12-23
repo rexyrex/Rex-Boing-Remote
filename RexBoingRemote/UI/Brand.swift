@@ -128,10 +128,17 @@ struct ServerBanner: View {
     var server: Server
     @ObservedObject var connection: ServerConnection
 
+    @Environment(\.dashboardStyle) private var style
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: 9) {
             Image(systemName: Brand.signalSymbol)
                 .font(.system(size: 12, weight: .bold))
+                // The waves go out while the app is trying to reach it.
+                .symbolEffect(
+                    .variableColor.iterative,
+                    isActive: !reduceMotion && [.late, .connecting].contains(connection.standing))
                 .foregroundStyle(isLive ? Brand.violet : Color.secondary)
                 .frame(width: 26, height: 26)
                 .background(
@@ -162,10 +169,12 @@ struct ServerBanner: View {
 
             PlatformChip(os: server.os, arch: server.arch)
 
+            LinkMeter(connection: connection, traced: style.isWindow)
+
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                HStack(spacing: 5) {
-                    StateDot(state: connection.state)
-                    Text(status(now: context.date))
+                HStack(spacing: 6) {
+                    StateDot(connection: connection)
+                    Text(connection.standingText(now: context.date))
                         .font(.system(size: 10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(isLive ? Color.primary : Color.secondary)
@@ -205,20 +214,6 @@ struct ServerBanner: View {
         }
         if keeps { parts.append("keeps history while this Mac is away") }
         return parts.joined(separator: " · ")
-    }
-
-    private func status(now: Date) -> String {
-        switch connection.state {
-        case .live:
-            guard let last = connection.lastSampleAt else { return "Live" }
-            let age = max(0, now.timeIntervalSince(last))
-            return age < 5 ? "Live" : "Live · \(Int(age)) s ago"
-        case .connecting: return "Connecting…"
-        case .waiting(let until, _):
-            return "Retrying in \(max(0, Int(until.timeIntervalSince(now).rounded()))) s"
-        case .attention: return "Needs attention"
-        case .idle: return "Paused"
-        }
     }
 }
 

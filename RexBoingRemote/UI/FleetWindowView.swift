@@ -73,8 +73,7 @@ struct FleetWindowView: View {
                         LiveCount(fleet: fleet, total: store.servers.count)
                     }
                 } icon: {
-                    Image(systemName: "square.grid.2x2")
-                        .foregroundStyle(Brand.violet)
+                    OverviewIcon()
                 }
                 .tag(FleetSelection.overview)
             }
@@ -189,6 +188,17 @@ struct FleetWindowView: View {
 
 // MARK: - What follows the whole fleet
 
+/// All Servers' icon: violet, or white on a selected row, whose ground is
+/// violet itself.
+private struct OverviewIcon: View {
+    @Environment(\.backgroundProminence) private var prominence
+
+    var body: some View {
+        Image(systemName: "square.grid.2x2")
+            .foregroundStyle(prominence == .increased ? Color.white : Brand.violet)
+    }
+}
+
 /// "3/4" beside All Servers.
 private struct LiveCount: View {
     @ObservedObject var fleet: Fleet
@@ -220,11 +230,11 @@ private struct FleetSubtitle: ViewModifier {
     }
 }
 
-/// The fleet's character in the toolbar, at the busiest live server's pace.
-private struct FleetMascot: View {
+/// The fleet's character in a header, at the busiest live server's pace.
+struct FleetMascot: View {
     @ObservedObject var fleet: Fleet
     @ObservedObject var settings: AppSettings
-    var isVisible: Bool
+    var isVisible = true
 
     var body: some View {
         let live = fleet.liveCount > 0
@@ -239,12 +249,12 @@ private struct FleetMascot: View {
     }
 }
 
-/// A server's character in the toolbar, at its own pace.
-private struct ServerMascot: View {
+/// A server's character, at its own pace.
+struct ServerMascot: View {
     var character: Visualizer
     @ObservedObject var connection: ServerConnection
     @ObservedObject var settings: AppSettings
-    var isVisible: Bool
+    var isVisible = true
 
     var body: some View {
         if connection.state == .live {
@@ -299,7 +309,7 @@ private struct SidebarServerRow: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            StateDot(state: connection.state)
+            StateDot(connection: connection)
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
@@ -310,6 +320,7 @@ private struct SidebarServerRow: View {
     private var caption: String {
         switch connection.state {
         case .live:
+            if connection.lateSince != nil { return "Checking the connection…" }
             if let host = connection.hello?.host,
                let os = [host.osName, host.osVersion].compactMap({ $0 }).joined(separator: " ").nilIfEmpty {
                 return os
@@ -325,10 +336,11 @@ private struct SidebarServerRow: View {
 
 // MARK: - Fleet overview
 
-/// Every server at once: a tile each, with its vitals and whatever needs
-/// attention. The fleet list of the popover, given a window's room.
+/// Every server at once: the fleet's extremes across the top, and a tile for
+/// each server with its vitals and whatever needs attention. The fleet list
+/// of the popover, given a window's room.
 struct FleetBoard: View {
-    /// Not observed: each tile watches its own server, and the summary the
+    /// Not observed: each tile watches its own server, and the strip the
     /// fleet.
     var fleet: Fleet
     @ObservedObject var store: ServerStore
@@ -343,23 +355,30 @@ struct FleetBoard: View {
                     Spacer()
                     FleetBoardSummary(fleet: fleet, total: store.servers.count)
                 }
+                .entrance(0)
 
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 300, maximum: 520), spacing: 12, alignment: .top)],
-                    alignment: .leading, spacing: 12
-                ) {
-                    ForEach(store.servers) { server in
+                if store.servers.count > 1 {
+                    FleetStrip(fleet: fleet, unit: settings.temperatureUnit, open: open)
+                        .entrance(1)
+                }
+
+                // Rows as full as each other: four servers in a width that
+                // holds three are two over two, not three over one.
+                BalancedRows(minimumWidth: 330, spacing: 12) {
+                    ForEach(Array(store.servers.enumerated()), id: \.element.id) { index, server in
                         if let connection = fleet.connection(server.id) {
-                            ServerTile(server: server, connection: connection, unit: settings.temperatureUnit)
+                            ServerTile(server: server, connection: connection, settings: settings)
                                 .onTapGesture { open(server.id) }
                                 .accessibilityAddTraits(.isButton)
                                 .accessibilityHint("Opens this server's dashboard")
                                 .accessibilityAction { open(server.id) }
+                                .entrance(index + 2)
                         }
                     }
                 }
             }
             .padding(18)
+            .overlayScrollers()
         }
     }
 }
@@ -384,77 +403,252 @@ private struct FleetBoardSummary: View {
     }
 }
 
-private struct ServerTile: View {
-    var server: Server
-    @ObservedObject var connection: ServerConnection
+/// Where the fleet is working hardest: the busiest processor, the fullest
+/// memory and the hottest machine, each with whose it is, and what all of
+/// them draw and move together.
+struct FleetStrip: View {
+    @ObservedObject var fleet: Fleet
     var unit: TemperatureUnit
+    var open: (Server.ID) -> Void
+
+    private struct Reading: Identifiable {
+        var id: String
+        var symbol: String
+        var value: String
+        var detail: String
+        var accent: Color
+        var tint: Color?
+        var server: Server.ID?
+    }
+
+    var body: some View {
+        let readings = readings
+        if !readings.isEmpty {
+            BalancedRows(minimumWidth: 168, spacing: 10) {
+                ForEach(readings) { reading in
+                    FleetFigure(
+                        title: reading.id, symbol: reading.symbol, value: reading.value,
+                        detail: reading.detail, accent: reading.accent, tint: reading.tint,
+                        open: reading.server.map { id in { open(id) } })
+                }
+            }
+        }
+    }
+
+    private var readings: [Reading] {
+        let live = fleet.ordered.compactMap { item in
+            item.connection.state == .live ? item.connection.snapshot.map { (item.server, $0) } : nil
+        }
+        guard !live.isEmpty else { return [] }
+        var out: [Reading] = []
+        if let (server, snapshot) = live.max(by: { $0.1.cpu.total < $1.1.cpu.total }) {
+            out.append(Reading(
+                id: "Busiest", symbol: "cpu", value: Format.percent(snapshot.cpu.total), detail: server.name,
+                accent: Palette.cpu, tint: tint(.load(snapshot.cpu.total)), server: server.id))
+        }
+        if let (server, snapshot) = live.max(by: { $0.1.memory.fractionUsed < $1.1.memory.fractionUsed }) {
+            out.append(Reading(
+                id: "Fullest memory", symbol: "memorychip", value: Format.percent(snapshot.memory.fractionUsed),
+                detail: server.name, accent: Palette.memory,
+                tint: tint(.memory(snapshot.memory.pressureLevel)), server: server.id))
+        }
+        let temperatures = live.compactMap { item in item.1.thermal.headlineCelsius.map { (item.0, $0) } }
+        if let (server, celsius) = temperatures.max(by: { $0.1 < $1.1 }) {
+            out.append(Reading(
+                id: "Hottest", symbol: "thermometer.medium", value: Format.temperature(celsius, unit: unit),
+                detail: server.name, accent: Palette.thermal, tint: tint(.temperature(celsius)), server: server.id))
+        }
+        let watts = live.compactMap { $0.1.power.totalWatts ?? $0.1.power.gpuWatts }
+        if !watts.isEmpty {
+            out.append(Reading(
+                id: "Power", symbol: "bolt", value: Format.watts(watts.reduce(0, +)),
+                detail: watts.count == live.count ? "all together" : "\(watts.count) of \(live.count) report it",
+                accent: Palette.power))
+        }
+        let down = live.reduce(0) { $0 + $1.1.network.rxBytesPerSecond }
+        let up = live.reduce(0) { $0 + $1.1.network.txBytesPerSecond }
+        out.append(Reading(
+            id: "Network", symbol: "network", value: Format.rate(down + up),
+            detail: "↓ \(Format.rate(down))  ↑ \(Format.rate(up))", accent: Palette.network))
+        return out
+    }
+
+    private func tint(_ severity: Severity) -> Color? {
+        severity == .calm ? nil : severity.swiftUIColor
+    }
+}
+
+/// One of the strip's figures. One that is a server's opens it.
+private struct FleetFigure: View {
+    var title: String
+    var symbol: String
+    var value: String
+    var detail: String
+    var accent: Color
+    var tint: Color?
+    var open: (() -> Void)?
 
     @State private var isHovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 9) {
-                RemoteCharacter(character: server.character, isLive: isLive)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(server.name)
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .lineLimit(1)
-                        StateDot(state: connection.state)
-                    }
-                    Text(connection.hello?.host == nil ? server.destinationLabel : subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                PlatformChip(os: server.os, arch: nil)
+        HStack(alignment: .center, spacing: 11) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 30, height: 30)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent.opacity(0.16)))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .kerning(0.5)
+                    .textCase(.uppercase)
+                    .foregroundStyle(.secondary)
+                RollingText(value, size: 18, color: tint ?? .primary)
+                Text(detail)
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .minimumScaleFactor(0.8)
             }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CardGround(accent: accent, corner: 13, highlighted: isHovering && open != nil))
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .onTapGesture { open?() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(value), \(detail)")
+        .accessibilityAddTraits(open == nil ? [] : .isButton)
+        .accessibilityAction { open?() }
+    }
+}
+
+struct ServerTile: View {
+    var server: Server
+    @ObservedObject var connection: ServerConnection
+    @ObservedObject var settings: AppSettings
+
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
 
             if isLive, let snapshot = connection.snapshot {
                 Sparkline(
                     values: connection.history.cpu.values, accent: Palette.cpu,
                     timestamps: connection.history.cpu.timestamps)
-                    .frame(height: 38)
+                    .frame(height: 52)
                     .allowsHitTesting(false)
+                    .transition(.opacity)
 
-                HStack(spacing: 0) {
-                    StatTile(label: "CPU", value: Format.percent(snapshot.cpu.total),
-                             tint: tint(.load(snapshot.cpu.total)))
-                    StatTile(label: "Memory", value: Format.percent(snapshot.memory.fractionUsed),
-                             tint: tint(.memory(snapshot.memory.pressureLevel)))
-                    StatTile(label: "GPU",
-                             value: snapshot.gpu.available ? Format.percent(snapshot.gpu.utilization) : "—")
-                    StatTile(label: "Temp", value: temperature(snapshot),
-                             tint: snapshot.thermal.headlineCelsius
-                                .flatMap { tint(.temperature($0)) })
-                    StatTile(label: "Power",
-                             value: (snapshot.power.totalWatts ?? snapshot.power.gpuWatts)
-                                .map { Format.watts($0) } ?? "—")
+                HStack(spacing: 12) {
+                    TileLevel(
+                        label: "CPU", value: Format.percent(snapshot.cpu.total), fraction: snapshot.cpu.total,
+                        accent: Palette.cpu, tint: tint(.load(snapshot.cpu.total)))
+                    TileLevel(
+                        label: "Memory", value: Format.percent(snapshot.memory.fractionUsed),
+                        fraction: snapshot.memory.fractionUsed, accent: Palette.memory,
+                        tint: tint(.memory(snapshot.memory.pressureLevel)))
+                    TileLevel(
+                        label: "GPU", value: snapshot.gpu.available ? Format.percent(snapshot.gpu.utilization) : "—",
+                        fraction: snapshot.gpu.available ? snapshot.gpu.utilization : 0, accent: Palette.gpu)
+                    TileLevel(
+                        label: "Temp",
+                        value: snapshot.thermal.headlineCelsius
+                            .map { Format.temperature($0, unit: settings.temperatureUnit) } ?? "—",
+                        fraction: (snapshot.thermal.headlineCelsius ?? 0) / 100, accent: Palette.thermal,
+                        tint: snapshot.thermal.headlineCelsius.flatMap { tint(.temperature($0)) })
+                    let watts = snapshot.power.totalWatts ?? snapshot.power.gpuWatts
+                    TileLevel(
+                        label: "Power", value: watts.map { Format.watts($0) } ?? "—",
+                        fraction: (watts ?? 0) / 150, accent: Palette.power)
                 }
 
-                if let flag = flag(snapshot) {
-                    FlagChip(text: flag.text, color: flag.color)
-                }
+                footer(snapshot)
             } else {
-                Text(connection.waitingText(for: server))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+                offline
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Palette.cardBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(isHovering ? Brand.violet.opacity(0.6) : Palette.cardStroke, lineWidth: 1))
+        // The tallest in its row sets the height for all of them.
+        .frame(maxWidth: .infinity, minHeight: 176, maxHeight: .infinity, alignment: .topLeading)
+        .background(CardGround(
+            accent: isLive ? Brand.violet : Color.secondary, corner: 14, highlighted: isHovering))
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+        .animation(Motion.settling, value: isLive)
         .accessibilityElement(children: .combine)
+    }
+
+    private var header: some View {
+        HStack(spacing: 9) {
+            ServerMascot(character: server.character, connection: connection, settings: settings)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 7) {
+                    Text(server.name)
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                    StateDot(connection: connection)
+                }
+                Text(connection.hello?.host == nil ? server.destinationLabel : subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            PlatformChip(os: server.os, arch: nil)
+        }
+    }
+
+    private func footer(_ snapshot: Snapshot) -> some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text("↓ \(Format.rate(snapshot.network.rxBytesPerSecond))")
+                Text("↑ \(Format.rate(snapshot.network.txBytesPerSecond))")
+            }
+            if let flag = flag(snapshot) {
+                FlagChip(text: flag.text, color: flag.color)
+            }
+            Spacer(minLength: 4)
+            LinkMeter(connection: connection)
+        }
+        .font(.system(size: 10.5))
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+
+    private var offline: some View {
+        HStack(alignment: .center, spacing: 10) {
+            switch connection.state {
+            case .waiting(let until, _): RetryRing(phase: .counting(until: until), color: Palette.elevated)
+            case .connecting: RetryRing(phase: .trying, color: Palette.elevated)
+            case .attention:
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.critical)
+            case .live, .idle: EmptyView()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(connection.waitingText(for: server))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let last = connection.lastSampleAt {
+                    // Falls behind by as much as a retry takes, which is no
+                    // matter for a time in minutes.
+                    Text("Last reading \(Format.duration(Date().timeIntervalSince(last))) ago")
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .transition(.opacity)
     }
 
     private var isLive: Bool { connection.state == .live }
@@ -475,11 +669,6 @@ private struct ServerTile: View {
         severity == .calm ? nil : severity.swiftUIColor
     }
 
-    private func temperature(_ snapshot: Snapshot) -> String {
-        snapshot.thermal.headlineCelsius
-            .map { Format.temperature($0, unit: unit) } ?? "—"
-    }
-
     private func flag(_ snapshot: Snapshot) -> (text: String, color: Color)? {
         if snapshot.extras.system?.rebootRequired == true { return ("Restart needed", Palette.elevated) }
         if let failed = snapshot.extras.system?.failedServices, !failed.isEmpty {
@@ -488,6 +677,31 @@ private struct ServerTile: View {
         if snapshot.memory.pressureLevel == .critical { return ("Memory pressure", Palette.critical) }
         if snapshot.disk.fractionUsed > 0.92 { return ("Disk nearly full", Palette.high) }
         return nil
+    }
+}
+
+/// A vital in a tile: its number over a bar for it.
+private struct TileLevel: View {
+    var label: String
+    var value: String
+    var fraction: Double
+    var accent: Color
+    var tint: Color?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint ?? .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            MiniBar(fraction: max(0, min(1, fraction)), accent: tint ?? accent, height: 3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -525,26 +739,16 @@ struct ServerBoard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let issue = connection.issueTitle {
-                ConnectionBanner(connection: connection, issue: issue)
+            ConnectionBannered(connection: connection) {
+                if let snapshot = connection.snapshot {
+                    board(snapshot)
+                } else {
+                    FirstConnection(server: server, connection: connection, animate: settings.animate)
+                }
             }
             if let snapshot = connection.snapshot {
-                board(snapshot)
                 Divider().opacity(0.5)
                 footer(snapshot)
-            } else {
-                VStack(spacing: 14) {
-                    ServerBanner(server: server, connection: connection)
-                        .frame(maxWidth: 560)
-                    ProgressView().controlSize(.small)
-                    Text(connection.waitingText(for: server))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(WindowBackdrop())
@@ -571,14 +775,17 @@ struct ServerBoard: View {
             ScrollView {
                 VStack(spacing: 14) {
                     ServerBanner(server: server, connection: connection)
+                        .entrance(0)
 
                     VitalsStrip(snapshot: snapshot, history: history, unit: unit, span: Self.span)
+                        .entrance(1)
 
                     columns(MonitorColumns.count(for: proxy.size.width), snapshot)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 16)
+                .overlayScrollers()
             }
         }
     }
@@ -595,14 +802,17 @@ struct ServerBoard: View {
                     processor(snapshot); memory(snapshot)
                     pressure(snapshot); system(snapshot)
                 }
+                .entrance(2)
                 column {
                     graphics(snapshot); gpuDetail(snapshot)
                     thermals(snapshot); power(snapshot); network(snapshot)
                 }
+                .entrance(3)
                 column {
                     historyCard; processes(snapshot)
                     storage(snapshot); volumes(snapshot); notices
                 }
+                .entrance(4)
             }
         case 2:
             HStack(alignment: .top, spacing: spacing) {
@@ -610,11 +820,13 @@ struct ServerBoard: View {
                     processor(snapshot); memory(snapshot); thermals(snapshot)
                     power(snapshot); pressure(snapshot); system(snapshot)
                 }
+                .entrance(2)
                 column {
                     graphics(snapshot); gpuDetail(snapshot); historyCard
                     processes(snapshot); network(snapshot)
                     storage(snapshot); volumes(snapshot); notices
                 }
+                .entrance(3)
             }
         default:
             column {
@@ -723,14 +935,23 @@ struct ServerBoard: View {
         }
     }
 
+    private var footerState: String {
+        switch connection.standing {
+        case .live: return "Live · every second"
+        case .late: return "Checking the connection…"
+        default: return StatusController.stateText(connection.state)
+        }
+    }
+
     /// What the cards take for granted: that the numbers are arriving, from
     /// which agent, and how long the machine has been up.
     private func footer(_ snapshot: Snapshot) -> some View {
         HStack(spacing: 14) {
             HStack(spacing: 6) {
-                StateDot(state: connection.state)
-                Text(connection.state == .live ? "Live · every second" : StatusController.stateText(connection.state))
+                StateDot(connection: connection)
+                Text(footerState)
             }
+            LinkMeter(connection: connection)
             if snapshot.cpu.processCount > 0 {
                 Text("\(snapshot.cpu.processCount) processes")
             }
