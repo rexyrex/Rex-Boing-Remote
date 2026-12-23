@@ -454,9 +454,9 @@ struct MCPCheck {
             "protocol", "energyImpact", "wakeupsPerSecond", "oneMinute", "fiveMinutes", "fifteenMinutes", "pointsHeld",
             "keptOnServerDays",
         ]
-        let units = ["Percent", "Bytes", "BytesPerSecond", "Celsius", "Watts", "RPM", "Seconds", "MHz", "Mbps"]
+        let units = ["Percent", "Bytes", "BytesPerSecond", "Celsius", "Watts", "RPM", "Seconds", "Milliseconds", "MHz", "Mbps"]
         func hasUnit(_ key: String) -> Bool { units.contains { key.hasSuffix($0) } }
-        let timeKeys: Set<String> = ["sampledAt", "nextRetryAt", "downSince", "since", "bootedAt", "startedAt", "now", "from", "to",
+        let timeKeys: Set<String> = ["sampledAt", "nextRetryAt", "downSince", "delayedSince", "since", "bootedAt", "startedAt", "now", "from", "to",
                                      "at", "heldSince", "maxAt", "quarterHourStart", "quarterHourEnd"]
         /// Every problem with a payload's conventions.
         func audit(_ value: JSONValue, key: String? = nil, unit: String? = nil, inProcess: Bool = false) -> [String] {
@@ -768,6 +768,15 @@ struct MCPCheck {
         let slowTable = wire(MCPPayload.processes(slowView, sortBy: .cpu, limit: 5, now: now))
         check(slowItem?["vitals"]?["ageSeconds"] == 1 && slowSnapshot["ageSeconds"] == 1 && slowTable["ageSeconds"] == 6,
               "ages go by the server's own clock, so a slow one's live readings aren't minutes old (\(slowSnapshot["ageSeconds"]?.intValue ?? -1), \(slowTable["ageSeconds"]?.intValue ?? -1))")
+        // The link itself: its round trip, and a reading that is overdue.
+        var lateView = slowView
+        lateView.latency = 0.0314
+        lateView.lateSince = now.addingTimeInterval(-7)
+        let lateItem = wire(MCPPayload.listServers([lateView], limit: 5, now: now))["servers"]?.arrayValue?.first
+        check(lateItem?["state"] == "live" && lateItem?["roundTripMilliseconds"] == 31 && lateItem?["delayedSince"] != nil
+              && slowItem?["roundTripMilliseconds"] == nil && slowItem?["delayedSince"] == nil
+              && lateItem.map { audit($0).isEmpty } == true,
+              "a live server's round trip is given, and since when a reading is overdue; neither where there is none")
         let attention = MCPServerView(server: Demo.machines[0].server, state: .attention(.hostKeyChanged))
         let attentionItem = MCPPayload.listServers([attention], limit: 5, now: now)["servers"]?.arrayValue?.first
         check(attentionItem?["state"] == "down" && attentionItem?["needsAttention"] == true && attentionItem?["vitals"] == nil,

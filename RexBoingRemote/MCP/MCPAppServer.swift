@@ -199,7 +199,7 @@ final class MCPAppServer {
             hello: connection.hello,
             notices: connection.notices, latest: connection.lastSample, latestFull: connection.lastFullSample,
             detailTimes: connection.detailTimes, background: connection.background, rings: connection.rings, appTables: connection.processHistory.samples,
-            receivedAt: connection.lastSampleAt)
+            receivedAt: connection.lastSampleAt, latency: connection.latency, lateSince: connection.lateSince)
     }
 
     // MARK: - Full detail

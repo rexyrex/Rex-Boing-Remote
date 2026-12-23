@@ -25,6 +25,10 @@ struct MCPServerView {
     var appTables: [ProcessSample] = []
     /// When `latest` arrived, by this Mac's clock.
     var receivedAt: Date?
+    /// The round trip to the agent, for an agent that answers pings.
+    var latency: TimeInterval?
+    /// Since when a live server's readings are overdue.
+    var lateSince: Date?
 
     /// How far this Mac's clock is ahead of the server's, in seconds (with
     /// the moment a sample takes to arrive), going by the newest sample.
@@ -53,6 +57,9 @@ enum MCPPayload {
         switch view.state {
         case .live:
             out.put("state", "live")
+            out.put("roundTripMilliseconds", view.latency.map { $0 * 1000 }, decimals: 0)
+            // Live, but a reading is overdue: the link is being checked.
+            out.put("delayedSince", view.lateSince)
         case .connecting where view.downSince != nil:
             // Down, with a retry under way right now.
             out.put("state", "down")
