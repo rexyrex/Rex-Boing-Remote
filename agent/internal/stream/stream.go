@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/collect"
@@ -69,7 +70,8 @@ func ClampInterval(v float64) float64 {
 //
 // Every line goes out in a single Write ending in "\n", and nothing but
 // protocol JSON is ever written to out. Requests are read from in on a
-// goroutine; malformed lines are ignored. Run does not close in: when it
+// goroutine; malformed lines are ignored. That goroutine answers pings
+// itself, so the answer never waits for a sample being taken. Run does not close in: when it
 // returns early (Count), the reader goroutine ends at in's next EOF or error.
 func Run(c collect.Collector, in io.Reader, out io.Writer, opts Options) error {
 	log := opts.Log
@@ -115,7 +117,11 @@ func Run(c collect.Collector, in io.Reader, out io.Writer, opts Options) error {
 	defer close(done)
 	requests := make(chan wire.Request, 16)
 	inEnded := make(chan struct{})
-	go readRequests(in, requests, inEnded, done)
+	pong := func(n int64) {
+		// A failed write ends the session at the next sample.
+		_ = w.line(wire.Pong{Type: "pong", N: n})
+	}
+	go readRequests(in, requests, pong, inEnded, done)
 	eof := (<-chan struct{})(inEnded)
 	if opts.Count > 0 {
 		eof = nil // a nil channel never fires: the count alone ends the stream
@@ -192,7 +198,8 @@ func seconds(v float64) time.Duration { return time.Duration(v * float64(time.Se
 
 // readRequests parses one request per line. Lines that are not JSON objects,
 // or longer than MaxLine, are skipped. It closes eof when in ends.
-func readRequests(in io.Reader, requests chan<- wire.Request, eof chan<- struct{}, done <-chan struct{}) {
+// Pings go to pong, everything else to requests.
+func readRequests(in io.Reader, requests chan<- wire.Request, pong func(int64), eof chan<- struct{}, done <-chan struct{}) {
 	defer close(eof)
 	r := bufio.NewReaderSize(in, 64<<10)
 	var line []byte
@@ -210,10 +217,15 @@ func readRequests(in io.Reader, requests chan<- wire.Request, eof chan<- struct{
 		if !tooLong && len(line) > 0 {
 			var req wire.Request
 			if json.Unmarshal(line, &req) == nil {
-				select {
-				case requests <- req:
-				case <-done:
-					return
+				if req.Ping != nil {
+					pong(*req.Ping)
+				}
+				if req.Want != "" || req.Interval != nil {
+					select {
+					case requests <- req:
+					case <-done:
+						return
+					}
 				}
 			}
 		}
@@ -224,8 +236,10 @@ func readRequests(in io.Reader, requests chan<- wire.Request, eof chan<- struct{
 	}
 }
 
-// writer marshals messages and writes each as one line.
+// writer marshals messages and writes each as one line. Samples and pongs
+// come from different goroutines, so a line at a time.
 type writer struct {
+	mu     sync.Mutex
 	out    io.Writer
 	log    io.Writer
 	warned bool
@@ -281,6 +295,8 @@ func (w *writer) sample(s *wire.Sample) error {
 
 func (w *writer) write(b []byte) error {
 	b = append(b, '\n')
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	n, err := w.out.Write(b)
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite

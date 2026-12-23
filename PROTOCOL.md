@@ -119,6 +119,7 @@ to draw from the samples themselves.
 {"want":"full"}
 {"want":"history"}
 {"interval":2}
+{"ping":41}
 ```
 
 * `vitals` (the default): the small set of numbers the menu bar and the fleet
@@ -133,7 +134,19 @@ to draw from the samples themselves.
   should not send 0 or less: the Go agent takes it as its default (1 second),
   the macOS agent as 0.5.
 
-The agent applies a request from its next sample on.
+* `ping`: answer with a pong carrying the same number, at once: not after the
+  sample being taken, and between two lines, never inside one. The app uses it
+  to tell a dead link from a busy server, and to measure the round trip. An
+  agent from before it (0.5.x and older) ignores it, and the app then judges
+  the link by the samples alone.
+
+The agent applies the other requests from its next sample on.
+
+### pong (agent → app)
+
+```json
+{"type":"pong","n":41}
+```
 
 ### sample (agent → app, every interval)
 

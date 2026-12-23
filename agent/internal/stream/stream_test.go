@@ -28,6 +28,8 @@ type fakeCollector struct {
 	// nanProcess puts a NaN in the process table and an infinity in the
 	// sensors, and nowhere else.
 	nanProcess bool
+	// slow holds every sample after the first until it is closed.
+	slow chan struct{}
 }
 
 func (f *fakeCollector) Host() wire.Host        { return wire.Host{Hostname: "fake", LogicalCores: 2} }
@@ -44,6 +46,9 @@ func (f *fakeCollector) Sample(d wire.Detail) *wire.Sample {
 	f.sampleAt = append(f.sampleAt, time.Now())
 	n := len(f.details)
 	f.mu.Unlock()
+	if f.slow != nil && n > 1 {
+		<-f.slow
+	}
 	if n == f.panicOn {
 		panic("sampler exploded")
 	}
@@ -74,6 +79,7 @@ type message struct {
 	Detail   wire.Detail `json:"detail"`
 	Resync   bool        `json:"resync"`
 	Code     string      `json:"code"`
+	N        int64       `json:"n"`
 	Interval float64     `json:"interval"`
 	CPU      *wire.CPU   `json:"cpu"`
 	Host     wire.Host   `json:"host"`
@@ -221,6 +227,34 @@ func TestMalformedRequestsIgnored(t *testing.T) {
 	}
 	if m.Detail != wire.DetailFull || m.Type != "sample" {
 		t.Errorf("valid request after garbage not applied: %+v", m)
+	}
+}
+
+func TestPingAnsweredDuringASlowSample(t *testing.T) {
+	f := &fakeCollector{slow: make(chan struct{})}
+	s := start(t, f, Options{Interval: 0.5})
+	s.next(t) // hello
+	s.next(t) // sample 1
+	for deadline := time.Now().Add(5 * time.Second); len(f.seen()) < 2; {
+		if time.Now().After(deadline) {
+			t.Fatal("no second sample begun")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Sample 2 is stuck. The answer comes all the same, and a ping changes
+	// neither the detail nor the pace.
+	io.WriteString(s.in, `{"ping":41}`+"\n"+`{"ping":42,"want":"full"}`+"\n")
+	for _, want := range []int64{41, 42} {
+		if m := s.next(t); m.Type != "pong" || m.N != want {
+			t.Fatalf("got %+v, want pong %d", m, want)
+		}
+	}
+	close(f.slow)
+	if m := s.next(t); m.Type != "sample" || m.Seq != 2 || m.Detail != wire.DetailVitals {
+		t.Errorf("after the pings: %+v", m)
+	}
+	if m := s.next(t); m.Type != "sample" || m.Seq != 3 || m.Detail != wire.DetailFull {
+		t.Errorf("a request that came with a ping was lost: %+v", m)
 	}
 }
 

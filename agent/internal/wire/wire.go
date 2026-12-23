@@ -310,6 +310,14 @@ type Notice struct {
 type Request struct {
 	Want     Detail   `json:"want,omitempty"`
 	Interval *float64 `json:"interval,omitempty"`
+	// Ping asks for a Pong with the same number, at once.
+	Ping *int64 `json:"ping,omitempty"`
+}
+
+// Pong answers a Request's Ping.
+type Pong struct {
+	Type string `json:"type"` // "pong"
+	N    int64  `json:"n"`
 }
 
 // Result is printed by install, upgrade and uninstall.

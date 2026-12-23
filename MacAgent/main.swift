@@ -255,16 +255,22 @@ enum Stream {
             // Parsed in a pool of its own: this thread lasts as long as the
             // session and has no run loop to drain one, so what
             // JSONSerialization autoreleased stayed until the app hung up.
-            func parse(_ line: String) -> (want: String?, interval: Double?)? {
+            func parse(_ line: String) -> (want: String?, interval: Double?, ping: Int?)? {
                 autoreleasepool {
                     guard let data = line.data(using: .utf8),
                           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
                     return (object["want"] as? String,
-                            object["interval"] as? Double ?? (object["interval"] as? Int).map(Double.init))
+                            object["interval"] as? Double ?? (object["interval"] as? Int).map(Double.init),
+                            object["ping"] as? Int)
                 }
             }
             while let line = readLine(strippingNewline: true) {
-                guard let (want, interval) = parse(line) else { continue }
+                guard let (want, interval, ping) = parse(line) else { continue }
+                // Answered from here, not from the sampler's queue: the app
+                // asks to learn whether the link works, and a sample that
+                // takes long must not look like a link that doesn't.
+                if let ping { writeRaw(Data(#"{"type":"pong","n":\#(ping)}"#.utf8)) }
+                guard want != nil || interval != nil else { continue }
                 queue.async {
                     switch want {
                     case "full":
@@ -373,7 +379,12 @@ enum Stream {
         return true
     }
 
+    /// One line at a time: samples and pongs come from different threads.
+    private static let output = NSLock()
+
     static func writeRaw(_ data: Data) {
+        output.lock()
+        defer { output.unlock() }
         do {
             try FileHandle.standardOutput.write(contentsOf: data + Data([0x0A]))
         } catch {
