@@ -64,6 +64,61 @@ type linuxTempSensor struct {
 	readAt    time.Time
 	slowReads int              // slow reads in a row, up to linuxSlowAfter
 	async     *linuxSensorRead // set once the sensor is read off the sampling goroutine
+	limits    *linuxLimitsRead // set while a drive's limits are still being asked for
+}
+
+// linuxLimitsRead is a drive's limits being read off the sampling goroutine.
+// In the nvme driver temp*_max is an admin command to the drive, just as
+// temp*_input is, and one that a busy or dying drive can sit on for seconds.
+type linuxLimitsRead struct {
+	mu         sync.Mutex
+	done       bool
+	high, crit *float64
+}
+
+// startLimits asks for s's limits in the background; done closes when they
+// are there.
+func (s *linuxTempSensor) startLimits(base string, read func(string) (int64, bool)) (done <-chan struct{}) {
+	ch := make(chan struct{})
+	r := &linuxLimitsRead{}
+	s.limits = r
+	go func() {
+		defer close(ch)
+		high, crit := linuxLimit(base+"_max", read), linuxLimit(base+"_crit", read)
+		r.mu.Lock()
+		r.high, r.crit, r.done = high, crit, true
+		r.mu.Unlock()
+	}()
+	return ch
+}
+
+// takeLimits takes the limits once they are there.
+func (s *linuxTempSensor) takeLimits() {
+	r := s.limits
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done {
+		s.high, s.crit, s.limits = r.high, r.crit, nil
+	}
+}
+
+// linuxAwait waits until every channel is closed, but at most for wait.
+func linuxAwait(wait time.Duration, all ...<-chan struct{}) {
+	if len(all) == 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for _, done := range all {
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // linuxSensorRead is a temperature read running off the sampling goroutine,
@@ -144,6 +199,7 @@ type linuxFan struct {
 	label   string
 	labeled bool
 	pm      string
+	limits  bool // minRPM and maxRPM were read
 	minRPM  *float64
 	maxRPM  *float64 // fanK_max when the chip reports it
 	maxSeen float64
@@ -224,8 +280,8 @@ func linuxPlausibleTemp(c float64) bool { return c > -40 && c < 150 }
 
 // linuxLimit reads a millidegree limit, ignoring nonsense such as the
 // 65261.85 °C some NVMe drives report as a sensor maximum.
-func linuxLimit(path string) *float64 {
-	v, ok := linuxReadInt(path)
+func linuxLimit(path string, read func(string) (int64, bool)) *float64 {
+	v, ok := read(path)
 	if !ok {
 		return nil
 	}
@@ -244,9 +300,16 @@ type linuxHwmonChip struct {
 }
 
 // discoverThermal lists every hwmon chip (and, without a CPU sensor, the
-// thermal zones), keeping per-sensor state of sensors already known.
+// thermal zones), keeping per-sensor state of sensors already known. That
+// includes their limits, which are the hardware's and don't change.
 func (c *linuxCollector) discoverThermal(now time.Time) {
 	ts := &c.thermal
+	read := c.readTemp
+	if read == nil {
+		read = linuxReadInt
+	}
+	var limits []<-chan struct{}
+	var asked []*linuxTempSensor
 	old := map[string]*linuxTempSensor{}
 	for _, s := range ts.sensors {
 		old[s.path] = s
@@ -307,7 +370,6 @@ func (c *linuxCollector) discoverThermal(now time.Time) {
 			label, _ := linuxReadValue(base + "_label")
 			s := &linuxTempSensor{path: base + "_input", category: category, pm: pm}
 			s.key, s.label, s.headline = linuxSensorName(ch.name, k, label, devName, ordinal, nvmeChips > 1, coretempChips > 1, counters)
-			s.high, s.crit = linuxLimit(base+"_max"), linuxLimit(base+"_crit")
 			switch {
 			case ch.name == "drivetemp":
 				// A SMART command can restart a SATA drive's spin-down
@@ -317,30 +379,54 @@ func (c *linuxCollector) discoverThermal(now time.Time) {
 			case category == "Storage":
 				s.every = linuxSlowEvery
 			}
-			if prev, ok := old[s.path]; ok {
+			switch prev, ok := old[s.path]; {
+			case ok:
 				s.value, s.valid, s.readAt = prev.value, prev.valid, prev.readAt
 				s.slowReads, s.async = prev.slowReads, prev.async
+				s.high, s.crit, s.limits = prev.high, prev.crit, prev.limits
+			case category == "Storage":
+				limits = append(limits, s.startLimits(base, read))
+				asked = append(asked, s)
+			default:
+				s.high, s.crit = linuxLimit(base+"_max", linuxReadInt), linuxLimit(base+"_crit", linuxReadInt)
 			}
 			chipSensors = append(chipSensors, s)
 		}
 		linuxPickHeadlines(category, chipSensors)
 		sensors = append(sensors, chipSensors...)
 
+		// amdgpu wakes a sleeping GPU to answer for its fan's limits, so
+		// they wait until something else has woken it.
+		asleep := false
+		if pm != "" {
+			state, _ := linuxReadValue(pm)
+			asleep = state == "suspended"
+		}
+
 		for _, k := range linuxIndexed(ch.files, "fan") {
 			base := filepath.Join(ch.dir, "fan"+strconv.Itoa(k))
 			label, _ := linuxReadValue(base + "_label")
 			f := &linuxFan{path: base + "_input", label: linuxFanLabel(ch.name, k, label), labeled: label != "" || category == "GPU", pm: pm}
-			if v, ok := linuxReadUint(base + "_min"); ok {
-				f.minRPM = wire.F(float64(v))
-			}
-			if v, ok := linuxReadUint(base + "_max"); ok && v > 0 {
-				f.maxRPM = wire.F(float64(v))
-			}
 			if prev, ok := oldFans[f.path]; ok {
 				f.maxSeen = prev.maxSeen
+				f.limits, f.minRPM, f.maxRPM = prev.limits, prev.minRPM, prev.maxRPM
+			}
+			if !f.limits && !asleep {
+				f.limits = true
+				if v, ok := linuxReadUint(base + "_min"); ok {
+					f.minRPM = wire.F(float64(v))
+				}
+				if v, ok := linuxReadUint(base + "_max"); ok && v > 0 {
+					f.maxRPM = wire.F(float64(v))
+				}
 			}
 			fans = append(fans, f)
 		}
+	}
+
+	linuxAwait(linuxSensorWait, limits...)
+	for _, s := range asked {
+		s.takeLimits()
 	}
 
 	hasCPU := false
@@ -592,7 +678,7 @@ func (c *linuxCollector) discoverThermalZones(old map[string]*linuxTempSensor) [
 		for _, f := range files {
 			if strings.HasPrefix(f, "trip_point_") && strings.HasSuffix(f, "_type") {
 				if t, _ := linuxReadValue(filepath.Join(dir, f)); t == "critical" {
-					s.crit = linuxLimit(filepath.Join(dir, strings.TrimSuffix(f, "_type")+"_temp"))
+					s.crit = linuxLimit(filepath.Join(dir, strings.TrimSuffix(f, "_type")+"_temp"), linuxReadInt)
 				}
 			}
 		}
@@ -660,6 +746,7 @@ func (c *linuxCollector) sampleThermal(full bool, gpus []wire.GPU, now time.Time
 	var waits []<-chan struct{}
 	var started []*linuxTempSensor
 	for _, s := range ts.sensors {
+		s.takeLimits()
 		if !full && (!s.headline || s.fullOnly) {
 			continue
 		}
@@ -692,20 +779,9 @@ func (c *linuxCollector) sampleThermal(full bool, gpus []wire.GPU, now time.Time
 		s.value = float64(v) / 1000
 		s.valid = ok && linuxPlausibleTemp(s.value)
 	}
-	if len(waits) > 0 {
-		timer := time.NewTimer(linuxSensorWait)
-	wait:
-		for _, done := range waits {
-			select {
-			case <-done:
-			case <-timer.C:
-				break wait
-			}
-		}
-		timer.Stop()
-		for _, s := range started {
-			s.collectAsync(now)
-		}
+	linuxAwait(linuxSensorWait, waits...)
+	for _, s := range started {
+		s.collectAsync(now)
 	}
 
 	out := &wire.Thermal{}

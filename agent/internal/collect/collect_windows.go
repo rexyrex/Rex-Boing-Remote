@@ -343,6 +343,7 @@ func (c *winCollector) Sample(detail wire.Detail) *wire.Sample {
 	c.safe("battery", func() { s.Battery = c.sampleBattery() })
 	var lhm *winLHMReading
 	c.safe("lhm", func() { lhm = c.lhm.reading() })
+	c.nv.Pace(nvidia.PaceFor(detail))
 	c.safe("gpu", func() { s.GPUs = c.sampleGPUs(lhm) })
 	c.safe("thermal", func() { s.Thermal = c.sampleThermal(lhm, s.GPUs, full) })
 	c.safe("power", func() { s.Power = c.samplePower(lhm, s.GPUs) })

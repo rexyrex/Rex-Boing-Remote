@@ -10,7 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/nvidia"
 	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/wire"
 )
 
@@ -427,6 +429,13 @@ func (c *linuxCollector) sampleGPUs(interval float64, resync, full bool) []wire.
 		out = append(out, w)
 	}
 	if c.nvidia != nil {
+		if r, ok := c.nvidia.(interface{ Pace(time.Duration) }); ok {
+			detail := wire.DetailVitals
+			if full {
+				detail = wire.DetailFull
+			}
+			r.Pace(nvidia.PaceFor(detail))
+		}
 		for _, g := range c.sampleNVIDIA() {
 			g.Engines = linuxCopyEngines(g.Engines) // never alias the reader's cache
 			out = append(out, g)

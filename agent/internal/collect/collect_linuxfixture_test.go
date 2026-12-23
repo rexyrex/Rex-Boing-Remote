@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1793,4 +1794,52 @@ func TestLinuxMissingRoot(t *testing.T) {
 		t.Errorf("no doctor checks")
 	}
 	_ = c.Host()
+}
+
+// A drive's limits are commands to the drive, as its temperature is: one that
+// doesn't answer them must hold up neither discovery nor the hello.
+func TestLinuxSlowDriveLimits(t *testing.T) {
+	c, _ := linuxTFixture(t, "linux-intel-hybrid")
+	release := make(chan struct{})
+	var limitReads atomic.Int32
+	c.readTemp = func(path string) (int64, bool) {
+		if strings.HasSuffix(path, "_max") || strings.HasSuffix(path, "_crit") {
+			limitReads.Add(1)
+			<-release
+		}
+		return linuxReadInt(path)
+	}
+	drive := func(s *wire.Sample) *wire.Sensor {
+		for i, sensor := range s.Thermal.Sensors {
+			if sensor.Category == "Storage" {
+				return &s.Thermal.Sensors[i]
+			}
+		}
+		t.Fatal("the fixture has no drive")
+		return nil
+	}
+	began := time.Now()
+	c.Capabilities()
+	s := c.Sample(wire.DetailFull)
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("a stuck drive held the first sample up for %v", took)
+	}
+	if d := drive(s); d.High != nil || d.Celsius == 0 {
+		t.Errorf("while its limits are stuck: %+v", d)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for drive(s).High == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		s = c.Sample(wire.DetailFull)
+	}
+	if d := drive(s); d.High == nil {
+		t.Errorf("the limits never arrived: %+v", d)
+	}
+	// Known limits are kept, not asked for again with every rediscovery.
+	reads := limitReads.Load()
+	c.rediscoverNext()
+	if d := drive(c.Sample(wire.DetailFull)); d.High == nil || limitReads.Load() != reads {
+		t.Errorf("after rediscovery: %+v, %d more reads", d, limitReads.Load()-reads)
+	}
 }

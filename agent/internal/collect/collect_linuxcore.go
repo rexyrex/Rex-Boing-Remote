@@ -56,7 +56,17 @@ type linuxCollector struct {
 	procs   linuxProcState
 
 	panicked map[string]bool
+	// When each section was last reported slow.
+	slowSaid map[string]time.Time
 }
+
+const (
+	// linuxSlowSection is how long one section may take before it is worth
+	// a line on stderr: nothing here should wait that long, and a sample
+	// that did is otherwise a gap nobody can explain.
+	linuxSlowSection = time.Second
+	linuxSlowAgain   = 5 * time.Minute
+)
 
 // linuxNVIDIA is what the collector uses of nvidia.Reader; tests fake it.
 type linuxNVIDIA interface {
@@ -83,7 +93,15 @@ func linuxJoin(root string, parts ...string) string {
 // (stdout carries only protocol lines). reset, when given, clears the
 // section's baselines so a corrupt state cannot fail every later sample.
 func (c *linuxCollector) guard(section string, fn func(), reset ...func()) {
+	began := time.Now()
 	defer func() {
+		if took := time.Since(began); took >= linuxSlowSection && began.Sub(c.slowSaid[section]) >= linuxSlowAgain {
+			if c.slowSaid == nil {
+				c.slowSaid = map[string]time.Time{}
+			}
+			c.slowSaid[section] = began
+			fmt.Fprintf(os.Stderr, "rex-boing-agent: slow: %s took %.1f s\n", section, took.Seconds())
+		}
 		if r := recover(); r != nil {
 			if c.panicked == nil {
 				c.panicked = map[string]bool{}

@@ -94,6 +94,26 @@ func find() string {
 	return ""
 }
 
+// Pace sets how old a reading may get before GPUs starts another run. Every
+// run is a process of its own, so a background agent, or a stream only the
+// menu bar looks at, asks less often than an open dashboard.
+func (r *Reader) Pace(every time.Duration) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.minInterval = every
+	r.mu.Unlock()
+}
+
+// PaceFor is the pace that suits a sample's detail.
+func PaceFor(detail wire.Detail) time.Duration {
+	if detail == wire.DetailFull {
+		return 2 * time.Second
+	}
+	return 5 * time.Second
+}
+
 // hangAfter is how long a run may go unanswered before its GPUs count as
 // unknown: the timeout plus two refresh intervals of slack.
 func (r *Reader) hangAfter() time.Duration { return timeout + 2*r.minInterval }

@@ -7,7 +7,9 @@ package collect
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"strconv"
 	"strings"
@@ -186,7 +188,7 @@ const (
 	linuxDockerRetry = 5 * time.Minute
 	// linuxDockerTimeout bounds the whole ask: a sample must not wait on a
 	// daemon that is busy.
-	linuxDockerTimeout = 500 * time.Millisecond
+	linuxDockerTimeout = 300 * time.Millisecond
 )
 
 // dockerName returns Docker's name for a container, or "" when the daemon
@@ -209,7 +211,10 @@ func (c *linuxCollector) dockerName(id string, now time.Time) string {
 	}
 	d.asked = now
 	names, err := linuxDockerList(c.path("run/docker.sock"), linuxDockerTimeout)
-	if err != nil { // /var/run is /run on anything recent; older hosts keep them apart
+	if errors.Is(err, fs.ErrNotExist) {
+		// /var/run is /run on anything recent; older hosts keep them apart.
+		// Only when there is no socket: a daemon too busy to answer is the
+		// same one there, and would take as long again.
 		names, err = linuxDockerList(c.path("var/run/docker.sock"), linuxDockerTimeout)
 	}
 	d.ok = err == nil

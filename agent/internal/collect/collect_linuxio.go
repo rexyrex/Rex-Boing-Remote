@@ -59,7 +59,15 @@ type linuxIface struct {
 	rx, tx       float64
 	drx, dtx     uint64 // bytes since the previous sample, for the totals
 	seen         bool
+	speed        *float64 // link speed in Mbit/s, as of speedAt
+	speedAt      time.Time
+	up           bool
 }
+
+// linuxSpeedEvery is how often a link's speed is read. Most drivers answer
+// under the kernel's network configuration lock, which containers coming and
+// going keep busy, and a cable is not swapped every second.
+const linuxSpeedEvery = 60 * time.Second
 
 // linuxNetState keeps interface baselines and session totals.
 type linuxNetState struct {
@@ -217,20 +225,28 @@ func (c *linuxCollector) sampleNetwork(interval float64, resync, full bool, now 
 		e := ns.ifaces[name]
 		dir := c.path("sys/class/net", name)
 		iface := wire.Interface{Name: name, RX: e.rx, TX: e.tx}
-		if v, ok := linuxReadInt(filepath.Join(dir, "speed")); ok && v > 0 {
-			iface.SpeedMbps = wire.F(float64(v))
-		}
+		up := false
 		switch state, _ := linuxReadValue(filepath.Join(dir, "operstate")); state {
 		case "up":
-			iface.Up = true
+			up = true
 		case "unknown":
 			// Tunnels report "unknown"; trust the administrative flag.
 			if s, err := linuxReadValue(filepath.Join(dir, "flags")); err == nil {
 				if v, err := strconv.ParseUint(strings.TrimPrefix(s, "0x"), 16, 64); err == nil {
-					iface.Up = v&1 == 1
+					up = v&1 == 1
 				}
 			}
 		}
+		iface.Up = up
+		// Again at once when the link came up, or when it was down: that
+		// is when a speed changes.
+		if e.speedAt.IsZero() || now.Sub(e.speedAt) >= linuxSpeedEvery || up != e.up {
+			e.speedAt, e.up, e.speed = now, up, nil
+			if v, ok := linuxReadInt(filepath.Join(dir, "speed")); ok && v > 0 {
+				e.speed = wire.F(float64(v))
+			}
+		}
+		iface.SpeedMbps = e.speed
 		out.Interfaces = append(out.Interfaces, iface)
 	}
 	return out

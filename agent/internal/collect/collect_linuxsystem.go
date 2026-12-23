@@ -18,12 +18,18 @@ import (
 // linuxSystemEvery is how often the slow system facts are refreshed.
 const linuxSystemEvery = 30 * time.Second
 
+// linuxFactsWait is how long a sample waits for the facts being refreshed.
+// They come from files on disk (/boot, /lib/modules, /var/lib), which take
+// under a millisecond, or as long as a saturated disk makes them.
+const linuxFactsWait = 100 * time.Millisecond
+
 // linuxSystemState caches the slow system facts.
 type linuxSystemState struct {
 	refreshedAt time.Time
-	cached      wire.System
 
-	mu            sync.Mutex // guards the fields below against the systemctl goroutine
+	mu            sync.Mutex // guards the fields below against the refreshing goroutines
+	cached        wire.System
+	factsRunning  bool
 	failed        []string
 	failedRunning bool
 }
@@ -33,19 +39,12 @@ func (c *linuxCollector) sampleSystem(now time.Time) *wire.System {
 	ss := &c.sys
 	if ss.refreshedAt.IsZero() || now.Sub(ss.refreshedAt) >= linuxSystemEvery {
 		ss.refreshedAt = now
-		var s wire.System
-		reboot, reason := c.rebootRequired()
-		s.RebootRequired, s.RebootReason = wire.B(reboot), reason
-		if data, err := linuxReadFile(c.path("var/lib/update-notifier/updates-available")); err == nil {
-			s.Updates, s.SecurityUpdates = linuxParseUpdates(string(data))
-		}
-		if n, ok := c.countContainers(); ok {
-			s.Containers = wire.I(n)
-		}
-		ss.cached = s
+		c.refreshFacts()
 		c.refreshFailedUnits()
 	}
+	ss.mu.Lock()
 	out := ss.cached
+	ss.mu.Unlock()
 	if data, err := linuxReadValue(c.path("proc/uptime")); err == nil {
 		if f := strings.Fields(data); len(f) > 0 {
 			out.Uptime, _ = strconv.ParseFloat(f[0], 64)
@@ -57,6 +56,45 @@ func (c *linuxCollector) sampleSystem(now time.Time) *wire.System {
 	}
 	ss.mu.Unlock()
 	return &out
+}
+
+// refreshFacts reads the facts that live on disk in the background, and
+// waits a moment for them. At most one read runs at a time: while a disk that
+// doesn't answer holds it up, samples go on with the facts from before.
+func (c *linuxCollector) refreshFacts() {
+	ss := &c.sys
+	ss.mu.Lock()
+	if ss.factsRunning {
+		ss.mu.Unlock()
+		return
+	}
+	ss.factsRunning = true
+	ss.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		facts, ok := wire.System{}, false
+		defer func() {
+			// A panic here would be the whole agent's, not one section's.
+			_ = recover()
+			ss.mu.Lock()
+			defer ss.mu.Unlock()
+			ss.factsRunning = false
+			if ok {
+				ss.cached = facts
+			}
+		}()
+		reboot, reason := c.rebootRequired()
+		facts.RebootRequired, facts.RebootReason = wire.B(reboot), reason
+		if data, err := linuxReadFile(c.path("var/lib/update-notifier/updates-available")); err == nil {
+			facts.Updates, facts.SecurityUpdates = linuxParseUpdates(string(data))
+		}
+		if n, counted := c.countContainers(); counted {
+			facts.Containers = wire.I(n)
+		}
+		ok = true
+	}()
+	linuxAwait(linuxFactsWait, done)
 }
 
 // refreshFailedUnits runs systemctl in the background so a slow or hung

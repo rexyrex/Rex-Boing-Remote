@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func TestLinuxCgroupOwner(t *testing.T) {
 
 // linuxTDocker serves one canned answer per connection on a Unix socket, as
 // the Docker daemon answers an HTTP/1.0 request, and counts the asks.
-func linuxTDocker(t *testing.T, socket string, answer func() string) *int {
+func linuxTDocker(t *testing.T, socket string, answer func() string) *atomic.Int32 {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
 		t.Fatal(err)
@@ -66,14 +67,14 @@ func linuxTDocker(t *testing.T, socket string, answer func() string) *int {
 		t.Skipf("no Unix sockets here: %v", err)
 	}
 	t.Cleanup(func() { l.Close() })
-	asks := 0
+	asks := &atomic.Int32{}
 	go func() {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
-			asks++
+			asks.Add(1)
 			buf := make([]byte, 1024)
 			n, _ := conn.Read(buf)
 			if !strings.HasPrefix(string(buf[:n]), "GET /containers/json HTTP/1.0\r\n") {
@@ -84,7 +85,7 @@ func linuxTDocker(t *testing.T, socket string, answer func() string) *int {
 			conn.Close()
 		}
 	}()
-	return &asks
+	return asks
 }
 
 // linuxTShortRoot is a root short enough for a Unix socket's path (104
@@ -215,8 +216,8 @@ func TestLinuxProcessOwners(t *testing.T) {
 	// while it has named every container seen.
 	linuxTPause(c, 2*time.Second)
 	c.sampleProcesses(time.Now())
-	if *asks != 1 {
-		t.Errorf("the Docker daemon was asked %d times, want 1", *asks)
+	if asks.Load() != 1 {
+		t.Errorf("the Docker daemon was asked %d times, want 1", asks.Load())
 	}
 
 	// A container the daemon did not list keeps its short id, and the
@@ -231,8 +232,8 @@ func TestLinuxProcessOwners(t *testing.T) {
 			t.Errorf("an unnamed container: %+v", r)
 		}
 	}
-	if *asks != 1 {
-		t.Errorf("the Docker daemon was asked again within %v: %d asks", linuxDockerRefresh, *asks)
+	if asks.Load() != 1 {
+		t.Errorf("the Docker daemon was asked again within %v: %d asks", linuxDockerRefresh, asks.Load())
 	}
 	names = `[{"Id":"` + other + `","Names":["/redis"]}]`
 	c.procs.docker.asked = time.Now().Add(-linuxDockerRefresh - time.Second)
@@ -243,8 +244,8 @@ func TestLinuxProcessOwners(t *testing.T) {
 			t.Errorf("a container named since: %+v", r)
 		}
 	}
-	if *asks != 2 {
-		t.Errorf("the Docker daemon was asked %d times in all, want 2", *asks)
+	if asks.Load() != 2 {
+		t.Errorf("the Docker daemon was asked %d times in all, want 2", asks.Load())
 	}
 	// The listing replaced the names whole: a container gone from it has
 	// lost its name by the next scan, and is its short id again.
