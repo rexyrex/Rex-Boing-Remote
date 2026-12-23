@@ -25,6 +25,22 @@ stream() {
     for i in $(seq 1 "$1"); do sample "$i"; sleep 0.3; done
 }
 
+# Answers pings as an agent does, until stdin closes. Its reader is a child
+# of its own, so it ends with the script.
+answer_pings() {
+    exec 3<&0
+    while read -r line <&3; do
+        case "$line" in
+            *'"ping":'*) n=${line##*'"ping":'}; printf '{"type":"pong","n":%d}\n' "${n%%[!0-9]*}" ;;
+        esac
+    done &
+    trap "kill $! 2>/dev/null" EXIT
+    trap 'exit 143' TERM
+}
+# Whichever address the destination names, in user@address.
+address="${*: -2:1}"
+address="${address#*@}"
+
 case "$FAKE_SSH_SCENARIO" in
     steady)
         stream 1000 ;;
@@ -93,6 +109,43 @@ case "$FAKE_SSH_SCENARIO" in
             # exec, so the watchdog's signal ends the sleep too instead of
             # leaving it running on its own for ten minutes.
             exec sleep 600
+        fi
+        stream 1000 ;;
+    stall-then-resume)
+        # Too busy to sample for a while, and too busy to let a second login
+        # through: the first session goes on where it was.
+        if [ "$n" -eq 1 ]; then
+            stream 4
+            sleep 9
+            for i in $(seq 5 1000); do sample "$i"; sleep 0.3; done
+        fi
+        exec sleep 600 ;;
+    busy)
+        # Answers pings all along, but a sample takes six seconds.
+        answer_pings
+        stream 4
+        for i in $(seq 1 6); do sleep 1; done
+        for i in $(seq 5 1000); do sample "$i"; sleep 0.3; done ;;
+    settled-drop)
+        # Up for three seconds, then a drop the next login makes good.
+        if [ "$n" -eq 1 ]; then
+            stream 10
+            echo "Connection to fake closed by remote host." >&2
+            exit 255
+        fi
+        stream 1000 ;;
+    settled-then-down)
+        # Up for three seconds, then gone: logins hang.
+        if [ "$n" -eq 1 ]; then
+            stream 10
+            exit 255
+        fi
+        exec sleep 600 ;;
+    stranger)
+        # Another machine answers at the first address.
+        if [ "$address" = "192.0.2.1" ]; then
+            echo "Host key verification failed." >&2
+            exit 255
         fi
         stream 1000 ;;
     refused)

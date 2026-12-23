@@ -228,6 +228,11 @@ final class Replay: @unchecked Sendable {
             let line = requests[requests.startIndex..<newline]
             requests.removeSubrange(requests.startIndex...newline)
             guard let request = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
+            if let ping = request["ping"] as? Int {
+                // A round trip's worth of delay, different for each server.
+                let base = 0.002 + Double(destination.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0xFF }) / 255 * 0.045
+                after(base * Double.random(in: 0.85...1.3) * Self.speed) { [self] in send(["type": "pong", "n": ping]) }
+            }
             if let want = request["want"] as? String, want == "vitals" || want == "full" {
                 detail = want
             }

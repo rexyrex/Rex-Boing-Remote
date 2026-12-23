@@ -29,6 +29,12 @@ final class Fleet: ObservableObject {
     private var lastPath: (status: NWPath.Status, interfaces: [String])?
     private var networkSettle: Timer?
     private var asleep = false
+    /// Keeps macOS from napping the app. It has no window most of the time,
+    /// which is when App Nap would slow the timers that watch over the
+    /// connections, and late timers look just like late servers. The Mac
+    /// may still sleep whenever it likes.
+    private let activity = ProcessInfo.processInfo.beginActivity(
+        options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching servers")
 
     init(store: ServerStore, settings: AppSettings) {
         self.store = store
@@ -54,6 +60,16 @@ final class Fleet: ObservableObject {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.didWake() }
+        }
+        // The display coming on is a second chance: should the wake itself
+        // ever go unannounced, the servers must not stay asleep for good.
+        workspace.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.asleep else { return }
+                self.didWake()
+            }
         }
 
         let reference = WeakReference(self)

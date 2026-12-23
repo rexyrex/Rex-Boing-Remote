@@ -13,6 +13,9 @@ final class AgentSession: @unchecked Sendable {
         /// (PROTOCOL.md, "Background history"). Decoded here, off the main
         /// actor: a two-day history is a few hundred kilobytes.
         case history(WireHistory)
+        /// The answer to a ping, and when it arrived on the monotonic clock.
+        /// Timed here: the main actor may get to it a frame or two later.
+        case pong(Int, at: TimeInterval)
         /// `stderr` is the tail of everything ssh wrote there. `sinceOutput`
         /// is what it wrote after the first line of output, nil if there
         /// was none: once the agent is talking, only that can say why the
@@ -31,6 +34,10 @@ final class AgentSession: @unchecked Sendable {
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private var buffer = Data()
+    /// How much of `buffer` was already searched for the end of its line, so
+    /// a long line that comes in many reads isn't searched again from the
+    /// start with each of them.
+    private var searched = 0
     private var stderrTail = Data()
     private var stderrSinceOutput: Data?
     private var outputClosed = false
@@ -143,17 +150,27 @@ final class AgentSession: @unchecked Sendable {
 
     // MARK: - Queue-confined
 
+    private struct Pong: Decodable { var n: Int }
+
     private func receive(_ data: Data) {
         if data.isEmpty { outputClosed = true }
         guard !finished, !data.isEmpty else { return }
         buffer.append(data)
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = buffer[buffer.startIndex..<newline]
-            buffer.removeSubrange(buffer.startIndex...newline)
+        var start = buffer.startIndex
+        // What is left over when this returns is one unfinished line.
+        defer {
+            buffer.removeSubrange(buffer.startIndex..<min(start, buffer.endIndex))
+            searched = buffer.count
+        }
+        var from = buffer.index(start, offsetBy: min(searched, buffer.count))
+        while let newline = buffer[from...].firstIndex(of: 0x0A) {
+            let line = buffer[start..<newline]
+            start = buffer.index(after: newline)
+            from = start
             guard !line.isEmpty else { continue }
             // A line that came whole in one read is held to the limit too.
             guard line.count <= Self.maximumLine else {
-                buffer.removeAll()
+                start = buffer.endIndex
                 appendError(Data("The server sent a line longer than the protocol allows.\n".utf8))
                 kill()
                 return
@@ -164,14 +181,18 @@ final class AgentSession: @unchecked Sendable {
                 if let history = try? decoder.decode(WireHistory.self, from: Data(line)) {
                     deliver(.history(history))
                 }
+            case .other("pong"):
+                if let pong = try? decoder.decode(Pong.self, from: Data(line)) {
+                    deliver(.pong(pong.n, at: ProcessInfo.processInfo.systemUptime))
+                }
             case let message?:
                 deliver(.message(message))
             case nil:
                 break
             }
         }
-        if buffer.count > Self.maximumLine {
-            buffer.removeAll()
+        if buffer.distance(from: start, to: buffer.endIndex) > Self.maximumLine {
+            start = buffer.endIndex
             appendError(Data("The server sent a line longer than the protocol allows.\n".utf8))
             kill()
         }
@@ -180,8 +201,18 @@ final class AgentSession: @unchecked Sendable {
     private func receiveError(_ data: Data) {
         if data.isEmpty { errorsClosed = true }
         guard !finished, !data.isEmpty else { return }
+        // The agent says so when something on the server held a sample up:
+        // worth a line in the log, where a gap in the readings is explained.
+        let text = String(decoding: data, as: UTF8.self)
+        if text.contains(Self.slowPrefix) {
+            connectionLog.notice("\(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300), privacy: .public)")
+        }
         appendError(data)
     }
+
+    /// How the agent begins a line about a slow reading, which is never why
+    /// a session ended.
+    static let slowPrefix = "rex-boing-agent: slow:"
 
     private func appendError(_ data: Data) {
         stderrTail.append(data)

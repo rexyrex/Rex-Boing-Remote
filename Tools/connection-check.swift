@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import RexBoingKit
 
 // Tools/check.sh connection
@@ -394,13 +395,122 @@ struct ConnectionCheck {
         check(connection.history.cpu.count >= 6, "history survives the drops (\(connection.history.cpu.count) points)")
         connection.stop()
 
-        // A stream that goes silent without closing is ended by the watchdog.
-        (connection, states) = run("hang-then-recover", seconds: 30) { c, seen in
-            seen.contains("waiting") && c.state == .live
+        // The steps after a silence, shortened: the app takes several times
+        // as long over each.
+        ServerConnection.patience = .init(late: 1.5, replace: 2.5, pong: 2, offline: 7, abandon: 12, settled: 2, bridge: 3, hello: 40)
+
+        // A stream that goes silent without closing gets a second session
+        // beside it, which takes over without the server ever going offline.
+        var sawLate = false
+        (connection, states) = run("hang-then-recover", seconds: 20) { c, _ in
+            if c.lateSince != nil { sawLate = true }
+            return attempts("hang-then-recover") == 2 && c.lateSince == nil && sawLate
         }
-        check(connection.state == .live && states.contains("waiting"),
-              "a silent stream is killed and replaced (\(states.joined(separator: " → ")))")
+        let afterTakeover = Date().addingTimeInterval(3)
+        while Date() < afterTakeover { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        let sessions = Run.sync("/usr/bin/pgrep", ["-P", String(getpid()), "-f", "fake-ssh.sh|sleep 600"]).stdout
+            .split(separator: "\n").count
+        check(connection.state == .live && states == ["idle", "connecting", "live"] && sawLate && sessions == 1,
+              "a silent stream is replaced without going offline (\(states.joined(separator: " → ")); \(sessions) running)")
         connection.stop()
+
+        // One that was only slow goes on, and the second session is dropped.
+        sawLate = false
+        (connection, states) = run("stall-then-resume", seconds: 20) { c, _ in
+            if c.lateSince != nil { sawLate = true }
+            return sawLate && c.lateSince == nil
+        }
+        check(connection.state == .live && states == ["idle", "connecting", "live"] && attempts("stall-then-resume") == 2,
+              "a stream that was only late goes on (\(states.joined(separator: " → ")))")
+        let afterResume = Date().addingTimeInterval(4)
+        while Date() < afterResume { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        let resumed = Run.sync("/usr/bin/pgrep", ["-P", String(getpid()), "-f", "fake-ssh.sh|sleep 600"]).stdout
+            .split(separator: "\n").count
+        check(resumed == 1 && connection.state == .live, "and the session opened beside it is gone (\(resumed) running)")
+        connection.stop()
+
+        // An agent that answers pings is left alone while it is busy.
+        sawLate = false
+        (connection, states) = run("busy", seconds: 20) { c, _ in
+            if c.lateSince != nil { sawLate = true }
+            return sawLate && c.lateSince == nil
+        }
+        check(connection.state == .live && states == ["idle", "connecting", "live"] && attempts("busy") == 1,
+              "a busy agent that answers pings isn't given a second session (\(states.joined(separator: " → ")), \(attempts("busy")) run)")
+        check((connection.latency ?? 9) < 0.5 && !connection.latencies.isEmpty, "the round trip is measured (\(connection.latency ?? -1) s)")
+        connection.stop()
+
+        // A settled session that drops is bridged…
+        sawLate = false
+        (connection, states) = run("settled-drop", seconds: 20) { c, _ in
+            if c.lateSince != nil { sawLate = true }
+            return attempts("settled-drop") == 2 && c.lateSince == nil
+        }
+        check(connection.state == .live && states == ["idle", "connecting", "live"] && sawLate && connection.lastFailure == nil,
+              "a short break never shows as offline (\(states.joined(separator: " → ")))")
+        connection.stop()
+
+        // …but not for longer than a reconnect takes.
+        (connection, states) = run("settled-then-down", seconds: 20) { c, _ in c.downSince != nil }
+        check(connection.state == .connecting && connection.lateSince == nil && connection.lastFailure == "The server stopped answering.",
+              "a longer one does (\(states.joined(separator: " → ")), \(connection.lastFailure ?? "no reason"))")
+        connection.stop()
+        ServerConnection.patience = .init()
+
+        // Another machine at the first of a server's addresses, as on a
+        // network that isn't home: the next address gets its turn.
+        func runAddresses(_ addresses: [String], seconds: Double, until done: (ServerConnection) -> Bool) -> ServerConnection {
+            try? FileManager.default.removeItem(at: counter("stranger"))
+            setenv("FAKE_SSH_SCENARIO", "stranger", 1)
+            setenv("FAKE_SSH_COUNTER", counter("stranger").path, 1)
+            let connection = ServerConnection(server: Server(
+                name: "paired", host: addresses[0], user: "rex", addresses: addresses, hostKeyAlias: "rbr-check"))
+            reasons = []
+            let observer = connection.$state.sink { if case .waiting(_, let reason) = $0 { reasons.append(reason) } }
+            connection.start()
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline && !done(connection) { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            observer.cancel()
+            return connection
+        }
+        // 192.0.2.0/24 is reserved for documentation: nothing answers there,
+        // so the race finds no winner and the list's order decides.
+        connection = runAddresses(["192.0.2.1", "192.0.2.2"], seconds: 25) { $0.state == .live }
+        check(connection.state == .live && reasons == ["Another machine answered at 192.0.2.1."],
+              "a stranger at one address isn't the server changing (\(reasons), \(connection.state))")
+        connection.stop()
+        connection = runAddresses(["192.0.2.1"], seconds: 8) { if case .attention = $0.state { return true } else { return false } }
+        check(connection.state == .attention(.hostKeyChanged), "a stranger at its only address is (\(connection.state))")
+        connection.stop()
+        let listener = try? NWListener(using: .tcp, on: .any)
+        listener?.newConnectionHandler = { $0.cancel() }
+        listener?.start(queue: .global())
+        let listening = Date().addingTimeInterval(3)
+        while Date() < listening, (listener?.port?.rawValue ?? 0) == 0 { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        let port = Int(listener?.port?.rawValue ?? 0)
+        var winner: String?
+        var raced = false
+        let raceStarted = Date()
+        Task { winner = await AddressRace.winner(among: ["192.0.2.1", "192.0.2.2", "[::1]", "127.0.0.1"], port: port); raced = true }
+        while !raced && Date().timeIntervalSince(raceStarted) < 10 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let raceTook = Date().timeIntervalSince(raceStarted)
+        check((winner == "[::1]" || winner == "127.0.0.1") && raceTook < 2,
+              "the address that answers is found at once (\(winner ?? "none") in \(String(format: "%.2f", raceTook)) s)")
+        listener?.cancel()
+
+        // What ssh says, in words.
+        for (stderr, status, expected) in [
+            ("", 255, "The server stopped answering."),
+            ("", 0, "The server ended the session."),
+            ("websocket: bad handshake\nConnection closed by UNKNOWN port 65535", 255, "The tunnel can't reach the server yet."),
+            ("kex_exchange_identification: read: Connection reset by peer\nConnection reset by 192.168.0.27 port 22", 255, "The server is there, but SSH isn't ready yet."),
+            ("kex_exchange_identification: Connection closed by remote host", 255, "The server is there, but SSH isn't ready yet."),
+            ("Connection timed out during banner exchange", 255, "The server is too busy to answer."),
+            ("ssh: connect to host nas port 22: Operation timed out", 255, "The server isn't answering."),
+        ] as [(String, Int32, String)] {
+            let said = ServerConnection.explain(stderr: stderr, status: status)
+            check(said == expected, "\(stderr.isEmpty ? "status \(status)" : stderr.debugDescription) reads: \(said)")
+        }
 
         // A server that is down for a while is retried with backoff, then found.
         (connection, states) = run("down-then-up", seconds: 25) { c, _ in c.state == .live }
@@ -512,10 +622,12 @@ struct ConnectionCheck {
 
         // A changed host key stops for good: no retry, ever.
         (connection, states) = run("host-key", seconds: 4) { _, _ in false }
-        check(connection.state == .attention(.hostKeyChanged), "a changed host key stops the connection")
-        check(attempts("host-key") == 1, "and is never retried on its own (\(attempts("host-key")) attempt)")
-        connection.retryNow()
-        check(connection.state == .attention(.hostKeyChanged), "not even by Retry Now")
+        check(connection.state == .attention(.hostKeyChanged), "a changed host key asks for the user")
+        check(attempts("host-key") == 1, "and isn't hammered (\(attempts("host-key")) attempt)")
+        // ssh checks the key before it logs in, so looking again is safe,
+        // and on another network the right machine may answer.
+        connection.networkChanged()
+        check(connection.state == .connecting, "a network change checks it again")
         connection.stop()
 
         // Demo mode: the recordings play through the same session and

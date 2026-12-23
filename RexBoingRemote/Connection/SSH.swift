@@ -55,13 +55,16 @@ enum SSH {
     /// - `ControlMaster=no`, `ControlPath=none`: a master connection that
     ///   outlived a network change stalls every client attached to it, so the
     ///   stream never rides on one, whatever the user's config says.
-    /// - `ServerAliveInterval` 5 × 3: a link that died while the Mac slept or
-    ///   moved networks is noticed within 15 seconds, not two hours.
+    /// - `ServerAliveInterval` 10 × 4: ssh's own check only cleans up. The
+    ///   app notices a silent link within seconds by its samples and pings,
+    ///   and opens a second session beside it (`ServerConnection.watchdog`);
+    ///   ssh giving up any sooner would end sessions to servers that are
+    ///   merely busy.
     static func background(_ target: Target, auth: Server.Auth, avoidAgent: Bool) -> [String] {
         var args = ["-T", "-o", "BatchMode=yes",
                     "-o", "StrictHostKeyChecking=yes",
                     "-o", "ControlMaster=no", "-o", "ControlPath=none",
-                    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+                    "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=4",
                     "-o", "TCPKeepAlive=yes",
                     "-o", "Compression=yes",
                     "-o", "ConnectionAttempts=1",
@@ -179,6 +182,12 @@ enum SSH {
             return true
         }
         return false
+    }
+
+    /// Whether anything stands between this Mac and the server, so that a
+    /// plain TCP connection to its address proves nothing.
+    static func usesProxy(_ config: [String: String]) -> Bool {
+        [config["proxyjump"], config["proxycommand"]].contains { $0 != nil && $0 != "none" }
     }
 
     /// Quotes a value for an `-o` option, which ssh parses like a config line.
