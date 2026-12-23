@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/collect"
+	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/history"
 	"github.com/rexyrex/Rex-Boing-Remote/agent/internal/wire"
 )
 
@@ -284,5 +286,30 @@ func TestTableScans(t *testing.T) {
 	}
 	if s.take(nil, false, later.Add(4*time.Second)) != nil || s.due(later.Add(6*time.Second)) {
 		t.Fatal("a failed scan is retried every tick")
+	}
+}
+
+// A machine that boots with its clock behind must not lose the history it
+// saved: serve waits for the clock rather than loading none of it.
+func TestAwaitClock(t *testing.T) {
+	began := time.Now()
+	awaitClock(context.Background(), began.Add(30*time.Second).UnixMilli(), io.Discard)
+	awaitClock(context.Background(), 0, io.Discard)
+	if took := time.Since(began); took > 500*time.Millisecond {
+		t.Errorf("waited %v for a clock that is right", took)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	awaitClock(ctx, began.Add(48*time.Hour).UnixMilli(), io.Discard)
+	if ctx.Err() == nil {
+		t.Error("a clock two days behind was not waited for")
+	}
+	rec := history.NewRecorder(2, began)
+	rec.Add(&wire.Sample{T: began.UnixMilli(), Interval: 2, CPU: &wire.CPU{Total: 0.5}})
+	if newest := history.Newest(rec.Export()); newest != began.UnixMilli() {
+		t.Errorf("Newest = %d, want %d", newest, began.UnixMilli())
+	}
+	if history.Newest([]byte("nonsense")) != 0 {
+		t.Error("nonsense has a newest point")
 	}
 }

@@ -58,18 +58,7 @@ enum LaunchAgent {
         }
         // Replace whatever runs now: an older definition, or a serve
         // started by hand.
-        for domain in domains { launchctl(["bootout", "\(domain)/\(label)"]) }
-        Background.stop()
-        var loaded: String?
-        var errors: [String] = []
-        for domain in domains {
-            let result = launchctl(["bootstrap", domain, plistPath])
-            if result.status == 0 {
-                loaded = domain
-                break
-            }
-            errors.append("\(domain): \(result.output)")
-        }
+        let (loaded, errors) = reload()
         guard let domain = loaded else {
             return ManageResult(ok: false, error: "install-failed",
                                 message: "launchd did not load the agent: \(errors.joined(separator: "; "))")
@@ -91,6 +80,33 @@ enum LaunchAgent {
                 + "\(HistoryRings.retentionText(days: status.keepDays ?? HistoryRings.defaultKeepDays)), "
                 + "as the LaunchAgent \(label). macOS starts it again whenever \(NSUserName()) logs in.",
             details: ["manager": "launchd", "plist": plistPath, "domain": domain, "interval": interval])
+    }
+
+    /// Stops whatever serves now and loads the plist afresh, which starts
+    /// it. Returns the domain it was loaded into, or why none took it.
+    ///
+    /// Never `kickstart`: launchd remembers the signature of the binary a
+    /// loaded job had, and kills the one an upgrade put in its place as an
+    /// impostor ("Launch Constraint Violation"), over and over. Only a job
+    /// loaded again is judged by the binary that is there now.
+    private static func reload() -> (domain: String?, errors: [String]) {
+        // Asked first, so it saves in its own time rather than launchd's.
+        Background.stop()
+        for domain in domains { launchctl(["bootout", "\(domain)/\(label)"]) }
+        var errors: [String] = []
+        // launchd takes a moment to forget the old job, and refuses the new
+        // one until it has.
+        let deadline = Date().addingTimeInterval(6)
+        repeat {
+            errors = []
+            for domain in domains {
+                let result = launchctl(["bootstrap", domain, plistPath])
+                if result.status == 0 { return (domain, []) }
+                errors.append("\(domain): \(result.output)")
+            }
+            usleep(500_000)
+        } while Date() < deadline
+        return (nil, errors)
     }
 
     static func uninstall() -> ManageResult {
@@ -123,14 +139,7 @@ enum LaunchAgent {
     @discardableResult
     static func restart() -> Bool {
         guard installed else { return false }
-        Background.stop()
-        var started = domains.contains { launchctl(["kickstart", "\($0)/\(label)"]).status == 0 }
-        if !started {
-            // Not loaded anywhere (the Mac restarted and no one has logged
-            // in since): load it.
-            started = domains.contains { launchctl(["bootstrap", $0, plistPath]).status == 0 }
-        }
-        guard started else { return false }
+        guard reload().domain != nil else { return false }
         let deadline = Date().addingTimeInterval(8)
         while Background.status(timeout: 0.5) == nil, Date() < deadline { usleep(100_000) }
         return true

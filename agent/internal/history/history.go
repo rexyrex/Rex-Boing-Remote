@@ -690,6 +690,25 @@ type wireMessage struct {
 	Usage     []Usage                      `json:"usage"`
 }
 
+// Newest returns the time of the latest point in what Export saved, or 0.
+func Newest(data []byte) int64 {
+	var m struct {
+		Tiers []struct {
+			T []int64 `json:"t"`
+		} `json:"tiers"`
+	}
+	if json.Unmarshal(data, &m) != nil {
+		return 0
+	}
+	var newest int64
+	for _, t := range m.Tiers {
+		if n := len(t.T); n > 0 {
+			newest = max(newest, t.T[n-1])
+		}
+	}
+	return newest
+}
+
 // Load restores rings saved by Export (or Message), dropping whatever has
 // aged out since under this recorder's retention (or lies in the future: a
 // clock that was wrong when they were saved). Started and the retention

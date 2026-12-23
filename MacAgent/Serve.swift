@@ -234,15 +234,25 @@ enum Background {
     }
 
     /// Asks the running serve to save and exit; true once it has stopped.
+    /// That is when it lets go of its lock: it stops answering well before,
+    /// while it still writes a long history out.
     @discardableResult
-    static func stop(wait: TimeInterval = 5) -> Bool {
+    static func stop(wait: TimeInterval = 15) -> Bool {
         guard ask("stop", timeout: 2) != nil else { return false }
         let deadline = Date().addingTimeInterval(wait)
         while Date() < deadline {
-            if status(timeout: 0.5) == nil { return true }
+            if !isServing { return true }
             usleep(100_000)
         }
         return false
+    }
+
+    /// Whether a serve of this user's holds the lock.
+    static var isServing: Bool {
+        let lock = open(runDirectory + "/serve.lock", O_RDWR)
+        guard lock >= 0 else { return false }
+        defer { close(lock) }
+        return flock(lock, LOCK_EX | LOCK_NB) != 0
     }
 
     // MARK: - Socket helpers

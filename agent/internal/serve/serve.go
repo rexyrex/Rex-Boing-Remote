@@ -36,9 +36,12 @@ const (
 	// SaveEvery is how often the rings are written to disk while running;
 	// they are also written when serve stops. A retention longer than
 	// longSaveAfter days makes a larger file, written SaveLongEvery instead.
-	SaveEvery     = 60 * time.Minute
-	SaveLongEvery = 3 * time.Hour
-	longSaveAfter = 7
+	// So does Windows, for another reason: it may end the agent at sign-out
+	// or shutdown without a word, and what wasn't saved is lost.
+	SaveEvery        = 60 * time.Minute
+	SaveWindowsEvery = 10 * time.Minute
+	SaveLongEvery    = 3 * time.Hour
+	longSaveAfter    = 7
 	// HistoryFile is the rings' file in the install directory.
 	HistoryFile = "history.json"
 	// SettingsFile holds the retention in the install directory.
@@ -125,6 +128,15 @@ func Run(ctx context.Context, c collect.Collector, opts Options) error {
 	}
 	interval = math.Min(10, math.Max(0.5, interval))
 
+	// Loading leaves out what lies in the future, and the next save would
+	// make that final: wait for a clock that is still behind at boot.
+	if data, err := ReadHistoryFile(filepath.Join(opts.Dir, HistoryFile)); err == nil {
+		awaitClock(ctx, history.Newest(data), log)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// A serve that was just asked to stop may still be finishing; wait a
 	// moment for it rather than giving up at once.
 	var l listener
@@ -183,6 +195,36 @@ func Run(ctx context.Context, c collect.Collector, opts Options) error {
 	return nil
 }
 
+const (
+	// clockSlack is how far ahead of the clock saved history may be before
+	// the clock is taken to be wrong rather than corrected by a little.
+	clockSlack = time.Minute
+	// clockWait bounds the wait for it. A machine without a battery-backed
+	// clock (a Raspberry Pi, a mini PC with a flat cell) starts in the past
+	// and is set right by NTP, usually within a minute of its network.
+	clockWait = 10 * time.Minute
+)
+
+// awaitClock waits until the clock has reached newest, the time of the last
+// saved point, or clockWait has passed or ctx is done.
+func awaitClock(ctx context.Context, newest int64, log io.Writer) {
+	behind := func() time.Duration { return time.Duration(newest-time.Now().UnixMilli()) * time.Millisecond }
+	if behind() <= clockSlack {
+		return
+	}
+	fmt.Fprintf(log, "rex-boing-agent: the clock is %s behind the saved history; waiting for it to be set\n",
+		behind().Round(time.Second))
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for started := time.Now(); behind() > clockSlack && time.Since(started) < clockWait; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 type server struct {
 	mu sync.Mutex
 	// saveMu makes saves one at a time: the sampling loop's and a
@@ -203,6 +245,7 @@ func (s *server) sample(ctx context.Context, c collect.Collector, interval float
 	defer tick.Stop()
 	var tables tableScans
 	lastSave := time.Now()
+	saving := make(chan struct{}, 1)
 	for {
 		now := time.Now()
 		sample := safeSample(c, s.log)
@@ -218,11 +261,23 @@ func (s *server) sample(ctx context.Context, c collect.Collector, interval float
 		if s.rec.Retention().Days > longSaveAfter {
 			every = SaveLongEvery
 		}
+		if runtime.GOOS == "windows" {
+			every = SaveWindowsEvery
+		}
 		s.mu.Unlock()
 		if now.Sub(lastSave) >= every {
-			lastSave = now
-			if err := s.save(); err != nil {
-				fmt.Fprintf(s.log, "rex-boing-agent: could not save history: %v\n", err)
+			select {
+			case saving <- struct{}{}:
+				lastSave = now
+				// Beside the sampling: on a busy disk the save waits for
+				// its turn, and history would have a gap at every one.
+				go func() {
+					defer func() { <-saving }()
+					if err := s.save(); err != nil {
+						fmt.Fprintf(s.log, "rex-boing-agent: could not save history: %v\n", err)
+					}
+				}()
+			default: // the last one is still at it
 			}
 		}
 		select {
