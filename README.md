@@ -31,8 +31,10 @@ a reboot or has failed services.
   happened overnight: 48 hours of vitals and the busiest processes, or up to
   30 days kept on the server for you (or an AI agent) to ask about.
 - **No root.** The agent runs as the user you log in as. It can only read.
-- **Reconnects by itself.** After your Mac sleeps, after either side reboots,
-  after Wi-Fi or a VPN changes.
+- **Holds on, and reconnects by itself.** A link that goes quiet is checked
+  within seconds and replaced beside the old one, so a hiccup of Wi-Fi or a
+  VPN passes without a server ever looking offline. After your Mac sleeps or
+  either side reboots, it is back on its own.
 - **Works with your SSH setup.** Aliases, jump hosts, `ProxyCommand`,
   1Password and Secretive agents, hardware keys: if `ssh myserver` works in
   Terminal, it works here.
@@ -111,7 +113,8 @@ Windows (Settings › System › Optional features).
 - **Open the window** for the long look: the window button in the popover,
   *Open Window* in a rex's right-click menu, or opening the app again from
   Applications. It is an ordinary resizable window with the servers down a
-  sidebar. *All Servers* shows the fleet as tiles; a server shows a strip of
+  sidebar. *All Servers* shows where the fleet is working hardest, and a tile
+  for each server; a server shows a strip of
   headline readings over every card with its detail open, in up to three
   columns, with five minutes of history in the graphs. While it is open the
   app is in the Dock and ⌘-Tab; Settings › General can open it at launch.
@@ -119,10 +122,15 @@ Windows (Settings › System › Optional features).
   the signal mark beside each rex in the menu bar — and every dashboard is
   headed by a banner naming the machine it is reading and how it gets there,
   so it is never mistaken for Rex Boing's view of this Mac.
+- The bars and milliseconds beside a server are its **link**: how long a
+  request takes to the agent and back, through whatever tunnels lie between.
+  Its dot sends out a ring with every reading that arrives. When one is
+  overdue the dot turns amber while the app checks the link.
 - When a server drops offline, its rex curls up and turns grey. The signal
   arcs pulse once on each connection attempt. The rex springs awake when
   readings return. With Reduce Motion on, the poses change without the bounce.
-  The server row shows why it disconnected and when the next try is.
+  The server row shows why it disconnected, and a ring runs down to the next
+  try.
   *Retry Now* skips the wait.
 
 ## History while your Mac is away
@@ -208,7 +216,7 @@ the argument `mcp`. The tools:
 
 | Tool | What it answers |
 |---|---|
-| `list_servers` | Every server: how it is reached, its OS and model, whether it is live or down (why, since when, the next try), its CPU, memory, GPU, temperature and power, what needs you (a reboot, failed services, updates, the agent's notices), and whether it keeps history in the background. |
+| `list_servers` | Every server: how it is reached, its OS and model, whether it is live or down (why, since when, the next try), how long a request takes to it and back, its CPU, memory, GPU, temperature and power, what needs you (a reboot, failed services, updates, the agent's notices), and whether it keeps history in the background. |
 | `get_server_snapshot` | Everything one server's dashboard shows now: CPU per core, GPUs, memory and swap, sensors and fans, power, pressure stall, network, disks and filesystems, battery and system, part by part if you like. |
 | `get_server_processes` | Its top processes by CPU, memory, GPU or disk, with their command lines and what each runs under (container, service, app or master process). |
 | `get_server_history` | Its vitals over a window of up to the last 48 hours, evened out to a few dozen points with the mean, low and high of each. |
