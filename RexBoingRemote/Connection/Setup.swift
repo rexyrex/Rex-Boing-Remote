@@ -182,7 +182,7 @@ final class Setup: ObservableObject {
         let install = await setupRun(
             target, control: control, [uploaded, "install", "--label", label],
             input: Data((publicKey + "\n").utf8), timeout: 60)
-        let result = Self.result(install.stdout)
+        let result = AgentReply.last(in: install.stdout)
         if os != "windows" {
             _ = await setupRun(target, control: control, ["rm", "-f", "\(directory)/\(upload)"], timeout: 20)
         } else {
@@ -283,8 +283,10 @@ final class Setup: ObservableObject {
     // MARK: - Updating and removing
 
     /// Replaces the agent on a server with the one bundled in this app,
-    /// through the restricted key's own upgrade command.
-    func upgrade(_ server: Server) async throws {
+    /// through the restricted key's own upgrade command. Returns what to
+    /// tell the user when it is updated but its history stayed stopped.
+    @discardableResult
+    func upgrade(_ server: Server) async throws -> String? {
         if Demo.isActive { throw Failure(message: Demo.setupRefusal) }
         // A server added by pairing code has no Repair: the fix there is the
         // install command, run on the server.
@@ -318,8 +320,13 @@ final class Setup: ObservableObject {
             SSH.ssh,
             options + ["upgrade", "--sha256", digest, "--size", String(data.count)],
             environment: SSH.backgroundEnvironment(), input: data, timeout: 300)
-        guard Self.result(result.stdout)?.ok == true else {
-            throw Failure(message: "The update didn't finish.", detail: Self.result(result.stdout)?.message ?? result.stderr)
+        let reply = AgentReply.last(in: result.stdout)
+        guard let reply, reply.ok else {
+            throw Failure(message: "The update didn't finish.", detail: reply?.message ?? result.stderr)
+        }
+        return await BackgroundService.ensureRunning(after: reply, os: os) { command in
+            await Run.async(
+                SSH.ssh, options + [command], environment: SSH.backgroundEnvironment(), timeout: 90)
         }
     }
 
@@ -334,7 +341,7 @@ final class Setup: ObservableObject {
             SSH.ssh, await Self.background(target, auth: server.auth) + command,
             environment: SSH.backgroundEnvironment(), timeout: 30)
         if let alias = server.hostKeyAlias { KnownHosts.forget(alias: alias) }
-        return Self.result(result.stdout)?.ok == true
+        return AgentReply.last(in: result.stdout)?.ok == true
     }
 
     /// Turns the agent's background mode on or off on a server, through
@@ -357,7 +364,7 @@ final class Setup: ObservableObject {
         }
         var result = await run()
         var upgraded = false
-        if Self.result(result.stdout) == nil, Self.refusedAsUnknown(result.stderr) {
+        if AgentReply.last(in: result.stdout) == nil, Self.refusedAsUnknown(result.stderr) {
             // An agent from before background mode: it cannot have a
             // service to remove, and needs this app's agent to install one.
             guard enabled else { return ("History was already off.", false) }
@@ -368,7 +375,7 @@ final class Setup: ObservableObject {
             upgraded = true
             result = await run()
         }
-        guard let parsed = Self.result(result.stdout) else {
+        guard let parsed = AgentReply.last(in: result.stdout) else {
             throw Failure(message: "The server didn't answer.", detail: ServerConnection.explain(stderr: result.stderr, status: result.status))
         }
         guard parsed.ok else {
@@ -395,7 +402,7 @@ final class Setup: ObservableObject {
         }
         var result = await run()
         var upgraded = false
-        if Self.result(result.stdout) == nil, Self.refusedAsUnknown(result.stderr) {
+        if AgentReply.last(in: result.stdout) == nil, Self.refusedAsUnknown(result.stderr) {
             guard server.auth == .appKey else {
                 throw Failure(message: "This server's agent is too old to keep more than 48 hours. Use Repair to update it, then try again.")
             }
@@ -403,7 +410,7 @@ final class Setup: ObservableObject {
             upgraded = true
             result = await run()
         }
-        guard let parsed = Self.result(result.stdout) else {
+        guard let parsed = AgentReply.last(in: result.stdout) else {
             throw Failure(message: "The server didn't answer.", detail: ServerConnection.explain(stderr: result.stderr, status: result.status))
         }
         guard parsed.ok else {
@@ -498,20 +505,6 @@ final class Setup: ObservableObject {
         macOS: System Settings › General › Sharing › Remote Login. \
         Windows: Settings › System › Optional features › OpenSSH Server, then start the sshd service.
         """
-
-    private struct Result: Decodable {
-        var ok: Bool
-        var error: String?
-        var message: String?
-    }
-
-    /// The agent's JSON result: the last line of output that parses as one.
-    private static func result(_ output: String) -> Result? {
-        for line in output.split(separator: "\n").reversed() {
-            if let parsed = try? JSONDecoder().decode(Result.self, from: Data(line.utf8)) { return parsed }
-        }
-        return nil
-    }
 
     /// What `version` prints: the agent's version, and the system and
     /// architecture of its build (Go's names: linux, amd64).

@@ -265,10 +265,10 @@ private struct ServerDetail: View {
         Task {
             do {
                 rememberArch()
-                try await setup.upgrade(target)
+                let note = try await setup.upgrade(target)
                 store.update(server.id) { $0.agentVersion = BundledAgent.version }
                 fleet.connection(server.id)?.restart()
-                message = "Updated to \(BundledAgent.version)."
+                message = ["Updated to \(BundledAgent.version).", note].compactMap { $0 }.joined(separator: " ")
             } catch {
                 message = (error as? Setup.Failure)?.message ?? error.localizedDescription
             }

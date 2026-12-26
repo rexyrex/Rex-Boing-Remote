@@ -21,7 +21,7 @@ mkdir -p .build/checks
 SOURCES=(
     RexBoingRemote/Connection/SSH.swift RexBoingRemote/Connection/AgentSession.swift
     RexBoingRemote/Connection/ServerConnection.swift RexBoingRemote/Connection/LocalNetwork.swift
-    RexBoingRemote/Connection/AddressRace.swift
+    RexBoingRemote/Connection/AddressRace.swift RexBoingRemote/Connection/AgentReply.swift
     RexBoingRemote/Model/Server.swift RexBoingRemote/Model/PairingCode.swift RexBoingRemote/Model/ServerStore.swift
     RexBoingRemote/App/Paths.swift Shared/History.swift
     RexBoingRemote/App/AppKey.swift RexBoingRemote/App/Askpass.swift

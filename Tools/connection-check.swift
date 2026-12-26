@@ -255,6 +255,42 @@ struct ConnectionCheck {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         check(openFiles() - filesBefore < 8, "a command that can't start leaks nothing (\(openFiles() - filesBefore) more files open)")
 
+        // MARK: Updating a Mac server that keeps history
+
+        // Its old agent says it restarted the background one, which up to
+        // 0.5.1 left it stopped: the new agent is asked, and starts it.
+        func afterUpdate(
+            service: String? = "restarted", os: String = "darwin", running: String?, starts: Bool = true
+        ) -> (sent: [String], note: String?) {
+            var sent: [String] = []
+            var outcome: String??
+            let update = AgentReply(ok: true, details: service.map { ["service": $0, "version": "0.6.1"] })
+            Task {
+                outcome = .some(await BackgroundService.ensureRunning(after: update, os: os) { command in
+                    sent.append(command)
+                    var result = Run.Result(status: 255, stdout: "", stderr: "")
+                    if command == "retention", let running {
+                        result = Run.Result(status: 0, stdout: "motd\n{\"details\":{\"keepDays\":\"30\",\"running\":\"\(running)\"},\"ok\":true}\n", stderr: "")
+                    } else if command == "install-service" {
+                        result = Run.Result(status: starts ? 0 : 1, stdout: "{\"ok\":\(starts)}\n", stderr: "")
+                    }
+                    return result
+                })
+            }
+            while outcome == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return (sent, outcome ?? nil)
+        }
+        let stopped = afterUpdate(running: "no")
+        check(stopped.sent == ["retention", "install-service"] && stopped.note == nil,
+              "history an update left stopped is started again (\(stopped.sent))")
+        let runs = afterUpdate(running: "yes")
+        check(runs.sent == ["retention"] && runs.note == nil, "history that restarted is left alone (\(runs.sent))")
+        check(afterUpdate(service: nil, running: "no").sent.isEmpty, "a server that keeps no history isn't given any")
+        check(afterUpdate(os: "linux", running: "no").sent.isEmpty, "nor is a Linux server asked, whose service manager restarts it")
+        check(afterUpdate(running: nil).sent == ["retention"], "a server that doesn't answer is not told to start one")
+        check(afterUpdate(running: "no", starts: false).note?.contains("install-service") == true,
+              "and one that can't start it says how")
+
         // MARK: The saved list
 
         // A list from another version still loads: keys it didn't have take
